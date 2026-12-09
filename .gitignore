@@ -1,0 +1,10 @@
+# macOS
+.DS_Store
+
+# Local environment files
+.env
+.env.*
+!.env.example
+
+# Local GitNexus index
+/.gitnexus/
