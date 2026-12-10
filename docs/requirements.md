@@ -59,7 +59,7 @@ Git 与本地文件共用发布声明格式，分别按提交或文件版本采�
 
 Sea 由 `incus-lb-controller` 提供 VIP，OPNsense 已通过 BGP 学到 VIP 路由。Portolan 使用这些现有地址和路由。VIP 分配、BGP 通告及路由配置继续由现有基础设施负责。
 
-Sea 当前实现按 Gateway、监听器和域名记录入口归属，在每条就绪 HTTPRoute 声明上携带 VIP。统一模型要求同一 Agent 在同一版本快照中分别上报 Gateway 地址观测和 HTTPRoute 发布声明。即使最后一条受管 HTTPRoute 已删除，平台指定的 Gateway 仍须独立跟踪，以便 File 等其他来源继续引用。通配监听器可承接路由明确声明的具体域名。切换到逻辑入口 ID 时需保留已有 Sea 发布的归属和移交记录。
+Sea 旧绑定按 Gateway、监听器和域名记录入口归属，并在每条就绪 HTTPRoute 声明上携带 VIP。配置 `gatewayBackends` 后，Sea Agent 在同一版本快照中分别上报 Gateway 地址观测和 HTTPRoute 发布声明。即使最后一条受管 HTTPRoute 已删除，平台指定的 Gateway 仍须独立跟踪，以便 File 等其他来源继续引用。通配监听器可承接路由明确声明的具体域名。切换到逻辑入口 ID 时需保留已有 Sea 发布的归属和移交记录。
 
 Docker 服务由 Traefik 承接。拟按 Traefik 实例和实际使用的 entryPoint 绑定入口与后端，在专用 entryPoint 或平台允许的 router 范围内，从明确限定域名的规则采集发布，例如正向 Host 条件与路径条件的交集。通配、正则和兜底路由可由 File 另行声明需要发布的具体域名。Traefik API 提供 router 名、规则、有效 entryPoint、运行状态和 service 引用；原始 Docker 自定义标签不在 router 响应中。监听值如 `:443` 不能确定边界可达地址，实际 IP 和映射端口可由 File 独立定义。容器地址属于 Traefik 到应用的一跳。Docker 健康过滤也可能导致 router 暂时消失，撤销判据留待 Traefik 实现规格确定。[Traefik 运行时字段](https://github.com/traefik/traefik/blob/v3.5.0/pkg/config/runtime/runtime_http.go#L68-L78) · [Docker 过滤逻辑](https://github.com/traefik/traefik/blob/v3.5.0/pkg/provider/docker/config.go#L168-L190)
 
