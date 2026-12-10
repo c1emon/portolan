@@ -8,3 +8,7 @@
 
 # Local GitNexus index
 /.gitnexus/
+
+/portolan
+/sea-agent.db
+/controller.db
