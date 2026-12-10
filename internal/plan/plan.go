@@ -49,18 +49,24 @@ type Association struct {
 	p.Ref
 }
 type Input struct {
-	Platform  Platform
-	Claims    []Claim
-	Inventory map[string]Item
-	Owners    map[string]string
-	Views     map[string]pub.View
-	Errors    map[string]string
-	Waiting   map[Association]bool
+	Platform        Platform
+	Claims          []Claim
+	Inventory       map[string]Item
+	Owners          map[string]string
+	Views           map[string]pub.View
+	Errors          map[string]string
+	Waiting         map[Association]bool
+	PendingBackends map[Association]string
 }
 
 func entranceKey(gateway, listener, host string) string { return gateway + "/" + listener + "/" + host }
-func Logical(c Claim) string                            { return entranceKey(c.Gateway, c.Listener, c.Host) }
-func (r Reference) Entrance(host string) string         { return entranceKey(r.Gateway, r.Listener, host) }
+func Logical(c Claim) string                            { return c.Reference("").Entrance(c.Host) }
+func (r Reference) Entrance(host string) string {
+	if r.EntranceID != "" {
+		return r.EntranceID + "/" + host
+	}
+	return entranceKey(r.Gateway, r.Listener, host)
+}
 
 func disagreement(a, b Intent) string {
 	var fields []string
@@ -99,7 +105,7 @@ func Build(in Input) Report {
 			for _, r := range i.Refs {
 				// Existing databases can contain references from before the
 				// transfer and inventory updates were made atomic.
-				if in.Owners[Logical(c)] == c.Source && r.Gateway == c.Gateway && r.Listener == c.Listener && i.Host == c.Host && r.Source != c.Source {
+				if in.Owners[Logical(c)] == c.Source && r.Entrance(i.Host) == Logical(c) && r.Source != c.Source {
 					held[k] = why
 					continue
 				}
@@ -132,15 +138,10 @@ func Build(in Input) Report {
 			continue
 		}
 		currentPolicies[Association{c.Source, c.Ref}] = name
-		intents, e := in.Platform.Resolve(c, name)
-		if e != nil {
-			hold(c, e.Error())
-			continue
-		}
 		if owner == c.Source {
 			ownerRefs[entry] = append(ownerRefs[entry], c.Reference(name))
 		}
-		if len(intents) == 0 {
+		if in.Platform.Policies[name].Retired || len(in.Platform.Policies[name].Targets) == 0 {
 			continue
 		}
 		if previous, ok := sources[entry]; ok && previous != c.Source {
@@ -149,6 +150,15 @@ func Build(in Input) Report {
 		sources[entry] = c.Source
 		if in.Waiting[Association{c.Source, c.Ref}] {
 			hold(c, "source association awaiting confirmation")
+			continue
+		}
+		if why := in.PendingBackends[Association{c.Source, c.Ref}]; why != "" {
+			hold(c, why)
+			continue
+		}
+		intents, e := in.Platform.Resolve(c, name)
+		if e != nil {
+			hold(c, e.Error())
 			continue
 		}
 		resolved = append(resolved, resolvedClaim{entry: entry, intents: intents})

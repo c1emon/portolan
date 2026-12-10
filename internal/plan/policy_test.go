@@ -10,3 +10,26 @@ func TestExclusiveRecordSources(t *testing.T) {
 		}
 	}
 }
+
+func TestIndependentBindingAuthorization(t *testing.T) {
+	binding := Binding{Source: "file", Entrance: "edge", DefaultPolicy: "publish", AllowedPolicies: []string{"publish"}, DefaultBackend: "local", AllowedBackends: []string{"local"}}
+	for _, tc := range []struct {
+		name  string
+		edit  func(*Platform)
+		valid bool
+	}{
+		{"valid", func(*Platform) {}, true},
+		{"ambiguous", func(f *Platform) { f.Bindings = append(f.Bindings, binding) }, false},
+		{"unknown backend", func(f *Platform) { delete(f.BackendSources, "local") }, false},
+		{"unauthorized backend default", func(f *Platform) { f.Bindings[0].DefaultBackend = "remote" }, false},
+		{"unauthorized policy default", func(f *Platform) { f.Bindings[0].AllowedPolicies = nil }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := Platform{Bindings: []Binding{binding}, Policies: map[string]Policy{"publish": {Mode: "manual"}}, BackendSources: map[string]BackendSource{"local": {Source: "file"}}}
+			tc.edit(&f)
+			if err := f.Validate(nil); (err == nil) != tc.valid {
+				t.Fatalf("validation = %v", err)
+			}
+		})
+	}
+}

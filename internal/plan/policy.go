@@ -35,20 +35,24 @@ type Policy struct {
 type Binding struct {
 	Source, Gateway, Listener, DefaultPolicy string
 	AllowedPolicies                          []string
+	Entrance, DefaultBackend                 string
+	AllowedBackends                          []string
 }
+type BackendSource struct{ Source, Gateway string }
 type Platform struct {
-	Targets  map[string]Target
-	Policies map[string]Policy
-	Bindings []Binding
+	BackendSources map[string]BackendSource
+	Targets        map[string]Target
+	Policies       map[string]Policy
+	Bindings       []Binding
 }
 type Claim struct {
 	Source string
 	p.Declaration
 }
-type Reference struct{ Source, Object, Parent, Policy, Gateway, Listener string }
+type Reference struct{ Source, Object, Parent, Policy, Gateway, Listener, EntranceID, Path string }
 
 func (c Claim) Reference(policy string) Reference {
-	return Reference{Source: c.Source, Object: c.Object, Parent: c.Parent, Policy: policy, Gateway: c.Gateway, Listener: c.Listener}
+	return Reference{Source: c.Source, Object: c.Object, Parent: c.Parent, Policy: policy, Gateway: c.Gateway, Listener: c.Listener, EntranceID: c.EntranceID, Path: c.Path}
 }
 
 type Intent struct {
@@ -72,17 +76,34 @@ func Merge(base, over Options) Options {
 	}
 	return base
 }
-func (f Platform) Select(c Claim) (string, error) {
-	var matches []Binding
+func (f Platform) BindingFor(c Claim) (Binding, error) {
+	var match Binding
+	count := 0
 	for _, b := range f.Bindings {
 		if c.Source == b.Source && c.Gateway == b.Gateway && c.Listener == b.Listener {
-			matches = append(matches, b)
+			match = b
+			count++
 		}
 	}
-	if len(matches) != 1 {
-		return "", fmt.Errorf("expected one source/listener binding, found %d", len(matches))
+	if count != 1 {
+		return Binding{}, fmt.Errorf("expected one source/listener binding, found %d", count)
 	}
-	b := matches[0]
+	return match, nil
+}
+func (b Binding) SelectBackend(ref string) (string, error) {
+	if ref == "" {
+		ref = b.DefaultBackend
+	}
+	if ref == "" || !slices.Contains(b.AllowedBackends, ref) {
+		return "", fmt.Errorf("backend not authorized")
+	}
+	return ref, nil
+}
+func (f Platform) Select(c Claim) (string, error) {
+	b, err := f.BindingFor(c)
+	if err != nil {
+		return "", err
+	}
 	name := c.Policy
 	if name == "" {
 		name = b.DefaultPolicy
@@ -183,7 +204,35 @@ func (f Platform) Validate(caps map[string][]string) error {
 			}
 		}
 	}
+	for id, owner := range f.BackendSources {
+		if !p.Host(id) || !p.Host(owner.Source) || owner.Gateway != "" && !validGateway(owner.Gateway) {
+			return fmt.Errorf("invalid backend source for %q", id)
+		}
+	}
+	seen := map[[3]string]bool{}
 	for _, b := range f.Bindings {
+		key := [3]string{b.Source, b.Gateway, b.Listener}
+		if seen[key] {
+			return fmt.Errorf("duplicate binding for %s/%s/%s", b.Source, b.Gateway, b.Listener)
+		}
+		seen[key] = true
+		if !p.Host(b.Source) || (b.Gateway == "") != (b.Listener == "") || (b.Gateway != "" && !validGateway(b.Gateway)) || (b.Entrance != "" && !p.Host(b.Entrance)) || (b.Gateway == "" && b.Entrance == "") {
+			return fmt.Errorf("invalid entrance binding for %s", b.Source)
+		}
+		if b.DefaultBackend != "" || b.AllowedBackends != nil || b.Gateway == "" {
+			if _, err := b.SelectBackend(""); err != nil {
+				return fmt.Errorf("binding %s: default %w", b.Source, err)
+			}
+			for _, id := range b.AllowedBackends {
+				if _, ok := f.BackendSources[id]; !ok {
+					return fmt.Errorf("binding %s references unknown backend %s", b.Source, id)
+				}
+			}
+		}
+		// Legacy gateway bindings could grant a default without listing policies.
+		if (b.Entrance != "" || b.AllowedBackends != nil) && !slices.Contains(b.AllowedPolicies, b.DefaultPolicy) {
+			return fmt.Errorf("binding %s: default policy not authorized", b.Source)
+		}
 		for _, name := range append(slices.Clone(b.AllowedPolicies), b.DefaultPolicy) {
 			if _, ok := f.Policies[name]; !ok {
 				return fmt.Errorf("binding references unavailable policy")
@@ -191,6 +240,10 @@ func (f Platform) Validate(caps map[string][]string) error {
 		}
 	}
 	return nil
+}
+func validGateway(ref string) bool {
+	ns, name, ok := strings.Cut(ref, "/")
+	return ok && p.Host(ns) && p.Host(name)
 }
 func (f Platform) Resolve(c Claim, name string) ([]Intent, error) {
 	pol := f.Policies[name]
@@ -204,6 +257,9 @@ func (f Platform) Resolve(c Claim, name string) ([]Intent, error) {
 			return nil, fmt.Errorf("name outside target zone")
 		}
 		o := Merge(t.Defaults, over)
+		if t.Type == "caddy" && c.Port != 0 {
+			t.Port = c.Port
+		}
 		vs, e := values(t, o, c.Addresses)
 		if e != nil {
 			return nil, e
