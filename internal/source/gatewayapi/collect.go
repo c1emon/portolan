@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	core "k8s.io/api/core/v1"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	meta "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	gw "sigs.k8s.io/gateway-api/apis/v1"
@@ -94,11 +95,19 @@ func (c Cluster) Collect(source string) p.Snapshot {
 					}
 				}
 			}
-			if !accepted.LastTransitionTime.IsZero() && g.CreationTimestamp.After(accepted.LastTransitionTime.Time) {
+			// A condition can stay True across reconciliations, retaining its old
+			// transition time. The replacement Gateway's own current Programmed
+			// status confirms that the controller has processed the new object.
+			programmed := apimeta.FindStatusCondition(g.Status.Conditions, string(gw.GatewayConditionProgrammed))
+			if !accepted.LastTransitionTime.IsZero() && g.CreationTimestamp.After(accepted.LastTransitionTime.Time) &&
+				(programmed == nil || programmed.Status != meta.ConditionTrue || programmed.ObservedGeneration != g.Generation) {
 				wait(base, "gateway recreated after route acceptance")
 				continue
 			}
-			if accepted.Status != "True" && !(accepted.Status == "False" && accepted.Reason == "NotAllowedByListeners") {
+			rejected := accepted.Status == meta.ConditionFalse && slices.Contains([]string{
+				string(gw.RouteReasonNotAllowedByListeners), string(gw.RouteReasonNoMatchingListenerHostname), string(gw.RouteReasonNoMatchingParent),
+			}, accepted.Reason)
+			if accepted.Status != meta.ConditionTrue && !rejected {
 				wait(base, "awaiting current acceptance")
 				continue
 			}
@@ -125,7 +134,9 @@ func (c Cluster) Collect(source string) p.Snapshot {
 						matches = append(matches, l)
 					}
 				}
-				if accepted.Status == "False" && len(matches) == 0 {
+				// Accepted is parent-wide: another hostname can keep it True even
+				// after this concrete hostname stopped matching every listener.
+				if len(matches) == 0 {
 					continue
 				}
 				if len(matches) != 1 || accepted.Status != "True" || len(ips) == 0 {

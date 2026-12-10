@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"reflect"
@@ -11,6 +12,10 @@ import (
 	p "github.com/c1emon/portolan/internal/publication"
 	"github.com/c1emon/portolan/internal/store"
 )
+
+// ErrUnauthorized indicates that the snapshot endpoint refused the report
+// before accepting its version. A lost reply provides no such guarantee.
+var ErrUnauthorized = errors.New("snapshot authorization rejected")
 
 type Reporter struct {
 	DB         store.DB
@@ -50,6 +55,9 @@ func (r Reporter) Report(ctx context.Context, s p.Snapshot) error {
 		return e
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return fmt.Errorf("%w: HTTP %d", ErrUnauthorized, resp.StatusCode)
+	}
 	if resp.StatusCode != 204 {
 		return fmt.Errorf("snapshot HTTP %d", resp.StatusCode)
 	}

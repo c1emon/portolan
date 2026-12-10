@@ -46,6 +46,11 @@ type Claim struct {
 	p.Declaration
 }
 type Reference struct{ Source, Object, Parent, Policy, Gateway, Listener string }
+
+func (c Claim) Reference(policy string) Reference {
+	return Reference{Source: c.Source, Object: c.Object, Parent: c.Parent, Policy: policy, Gateway: c.Gateway, Listener: c.Listener}
+}
+
 type Intent struct {
 	Target, Host, Type, Mode, DependsOn, Zone, View string
 	Values                                          []pub.Value
@@ -211,7 +216,7 @@ func (f Platform) Resolve(c Claim, name string) ([]Intent, error) {
 			groups[v.Type] = append(groups[v.Type], v)
 		}
 		for typ, set := range groups {
-			out = append(out, Intent{Target: id, Host: c.Host, Type: typ, Mode: pol.Mode, DependsOn: o.DependsOn, Zone: t.Zone, View: t.View, Values: set, Refs: []Reference{{Source: c.Source, Object: c.Object, Parent: c.Parent, Policy: name, Gateway: c.Gateway, Listener: c.Listener}}})
+			out = append(out, Intent{Target: id, Host: c.Host, Type: typ, Mode: pol.Mode, DependsOn: o.DependsOn, Zone: t.Zone, View: t.View, Values: set, Refs: []Reference{c.Reference(name)}})
 		}
 	}
 	return out, nil

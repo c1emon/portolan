@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -46,76 +45,6 @@ func (c *Engine) save() error {
 		c.storageErr = c.db.Save("controller", c.state)
 	}
 	return c.storageErr
-}
-func (c *Engine) Configure(ctx context.Context, f plan.Platform, ad map[string]pub.Adapter) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	caps := map[string][]string{}
-	scopes := map[string]string{}
-	bindings := map[string]string{}
-	used := map[string]string{}
-	for id, a := range ad {
-		caps[id] = a.Types()
-		v, e := a.Scope(ctx)
-		if e != nil || v == "" {
-			return fmt.Errorf("unverified target identity %s", id)
-		}
-		if physical, ok := a.(interface {
-			PhysicalKeys(context.Context) ([]string, error)
-		}); ok {
-			keys, e := physical.PhysicalKeys(ctx)
-			if e != nil {
-				return fmt.Errorf("cannot confirm physical scope for %s", id)
-			}
-			for _, key := range keys {
-				if prior := used[key]; prior != "" && prior != id {
-					return fmt.Errorf("physical target overlap between %s and %s", id, prior)
-				}
-				used[key] = id
-			}
-		}
-		scopes[id] = v
-		t := f.Targets[id]
-		parts := []string{t.Type, v, t.Zone, t.View}
-		if a, ok := a.(interface{ Binding() string }); ok {
-			parts = append(parts, a.Binding())
-		}
-		bindings[id] = strings.Join(parts, "|")
-		if prior := c.state.Bindings[id]; prior != "" && prior != bindings[id] {
-			return fmt.Errorf("target %s changed management binding", id)
-		}
-	}
-	if e := f.Validate(caps); e != nil {
-		return e
-	}
-	for id, v := range c.state.Scopes {
-		if w, ok := scopes[id]; ok && w != v {
-			return fmt.Errorf("target %s changed scope", id)
-		}
-		for _, i := range c.state.Inventory {
-			if i.Target == id {
-				if _, ok := scopes[id]; !ok {
-					return fmt.Errorf("retain target %s until cleanup", id)
-				}
-				used[v] = id
-			}
-		}
-	}
-	for id, v := range scopes {
-		if old := used[v]; old != "" && old != id {
-			return fmt.Errorf("overlapping target scopes %s and %s", old, id)
-		}
-		used[v] = id
-	}
-	for id, v := range scopes {
-		c.state.Scopes[id] = v
-		c.state.Bindings[id] = bindings[id]
-	}
-	if e := c.save(); e != nil {
-		return e
-	}
-	c.platform, c.adapters = f, ad
-	return nil
 }
 func (c *Engine) Accept(identity string, s p.Snapshot) error {
 	c.mu.Lock()
@@ -230,20 +159,80 @@ func Confirmation(s plan.Step) string {
 func (c *Engine) Transfer(ctx context.Context, entry, from, to string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	seen := map[string]bool{}
-	for src, v := range c.state.Sources {
-		for _, d := range v.Active {
-			if plan.Logical(plan.Claim{Source: src, Declaration: d}) == entry {
-				seen[src] = true
+	owner := c.state.Owners[entry]
+	if from == to || from == "" || to == "" || owner != "" && owner != from {
+		return fmt.Errorf("source ownership changed")
+	}
+	if owner == "" {
+		hasInventory, fromTracked := false, false
+		for _, item := range c.state.Inventory {
+			for _, ref := range item.Refs {
+				if ref.Entrance(item.Host) == entry {
+					hasInventory = true
+					fromTracked = fromTracked || ref.Source == from
+				}
+			}
+		}
+		if hasInventory && !fromTracked {
+			return fmt.Errorf("old source does not own the tracked publication")
+		}
+		if !hasInventory {
+			if _, err := c.transferReferences(entry, from, false); err != nil {
+				return err
 			}
 		}
 	}
-	if from == to || !seen[to] || !seen[from] || c.state.Owners[entry] != "" && c.state.Owners[entry] != from {
-		return fmt.Errorf("source ownership changed")
+	replacement, err := c.transferReferences(entry, to, true)
+	if err != nil {
+		return err
+	}
+	// Transfer cleanup authority for previously selected targets too. The
+	// destination can withdraw before its first reconcile or after restart.
+	for key, item := range c.state.Inventory {
+		var keep []plan.Reference
+		for _, ref := range item.Refs {
+			if ref.Entrance(item.Host) != entry {
+				keep = append(keep, ref)
+			}
+		}
+		if len(keep) != len(item.Refs) {
+			item.Refs = append(keep, replacement...)
+			c.state.Inventory[key] = item
+		}
 	}
 	c.state.PreviousOwners[entry] = from
 	c.state.Owners[entry] = to
 	return c.save()
+}
+
+func (c *Engine) transferReferences(entry, source string, requireReady bool) ([]plan.Reference, error) {
+	state := c.state.Sources[source]
+	var refs []plan.Reference
+	for _, d := range state.Active {
+		claim := plan.Claim{Source: source, Declaration: d}
+		if plan.Logical(claim) != entry {
+			continue
+		}
+		if requireReady && waiting(state.Snapshot, d) {
+			return nil, fmt.Errorf("destination source association awaiting confirmation")
+		}
+		policy, err := c.platform.Select(claim)
+		if err != nil {
+			return nil, err
+		}
+		intents, err := c.platform.Resolve(claim, policy)
+		if err != nil {
+			return nil, err
+		}
+		if len(intents) == 0 {
+			return nil, fmt.Errorf("transfer policy has no active targets")
+		}
+		refs = append(refs, claim.Reference(policy))
+	}
+	if len(refs) == 0 {
+		return nil, fmt.Errorf("no authorized declaration for source %s", source)
+	}
+	return refs, nil
 }
 func (c *Engine) Adopt(ctx context.Context, token string) error {
 	c.mu.Lock()
@@ -252,9 +241,16 @@ func (c *Engine) Adopt(ctx context.Context, token string) error {
 		if s.Action != "adopt" || s.MemberID == "" || s.Want == nil || Confirmation(s) != token {
 			continue
 		}
+		verifier, verifiesReload := c.adapters[s.Target].(pub.AdoptionVerifier)
 		for _, m := range s.Seen.Members {
-			if m.ID == s.MemberID && (m.ManualOnly || c.platform.Targets[s.Target].Type == "oxidns" && (s.Seen.Pending || m.Value != *s.Want)) {
+			if m.ID == s.MemberID && (m.ManualOnly || c.platform.Targets[s.Target].Type == "oxidns" && (s.Seen.Pending && !verifiesReload || m.Value != *s.Want)) {
 				return fmt.Errorf("manual rule migration pending")
+			}
+		}
+		if verifiesReload {
+			change := pub.Change{Host: s.Host, ID: s.MemberID, Before: s.Seen, Want: s.Want}
+			if err := verifier.ConfirmAdoption(ctx, change); err != nil {
+				return err
 			}
 		}
 		i := s.Item
@@ -283,15 +279,22 @@ func dependencies(s plan.Step, r plan.Report) bool {
 	return false
 }
 
+func executable(action string) bool {
+	switch action {
+	case "create", "update", "delete", "forget", "verify":
+		return true
+	default:
+		return false
+	}
+}
+
 func approvedMembers(selected plan.Step, r plan.Report) map[string]*pub.Value {
 	allowed := map[string]*pub.Value{}
 	for _, s := range r.Steps {
 		if s.Target != selected.Target || s.Key() != selected.Key() && (s.Mode != "auto" || !dependencies(s, r)) {
 			continue
 		}
-		switch s.Action {
-		case "create", "update", "delete", "verify", "forget", "none":
-		default:
+		if s.Action != "none" && !executable(s.Action) {
 			continue
 		}
 		for _, id := range []string{s.MemberID, s.RemoteID, s.Proof} {
@@ -328,6 +331,16 @@ func (c *Engine) run(ctx context.Context, confirmation string, refresh func()) (
 		progress := false
 		for _, s := range r.Steps {
 			k := s.Key()
+			// A previously persisted transfer can predate atomic reference
+			// replacement. Keep recovered cleanup authority even in manual mode.
+			if previous := c.state.Inventory[k]; s.Want == nil && !slices.Equal(previous.Refs, s.Refs) {
+				previous.Refs = s.Refs
+				c.state.Inventory[k] = previous
+				if e := c.save(); e != nil {
+					c.mu.Unlock()
+					return r, e
+				}
+			}
 			if !dependencies(s, r) {
 				continue
 			}
@@ -350,17 +363,20 @@ func (c *Engine) run(ctx context.Context, confirmation string, refresh func()) (
 			if attempted[k] && s.Action != "forget" {
 				continue
 			}
-			if confirmation != "" {
-				if Confirmation(s) != confirmation {
-					continue
-				}
-				authorized = true
-			} else if s.Mode != "auto" {
+			if !executable(s.Action) {
 				continue
 			}
-			switch s.Action {
-			case "create", "update", "delete", "forget", "verify":
-			default:
+			// Retire verified inventory as part of the previously authorized
+			// deletion, including after restart. This makes no target write.
+			prior := c.state.Inventory[k]
+			finishDelete := s.Action == "forget" && prior.Want == nil && (prior.Action == "delete" || prior.Action == "verify")
+			if confirmation != "" {
+				if Confirmation(s) == confirmation {
+					authorized = true
+				} else if !finishDelete {
+					continue
+				}
+			} else if s.Mode != "auto" && !finishDelete {
 				continue
 			}
 			attempted[k] = true

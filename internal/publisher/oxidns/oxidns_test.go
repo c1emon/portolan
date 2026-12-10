@@ -191,3 +191,181 @@ func TestManualSelectorsBlockCompletedMigration(t *testing.T) {
 		t.Fatal(v, e)
 	}
 }
+
+type extraAnswers struct {
+	Runtime
+	host, kind string
+	values     []string
+}
+
+func (s extraAnswers) Query(ctx context.Context, host, kind string) ([]string, error) {
+	if s.host == host && s.kind == kind {
+		return s.values, nil
+	}
+	return s.Runtime.Query(ctx, host, kind)
+}
+
+func TestSplitDNSDoesNotClaimForwardedAnswers(t *testing.T) {
+	a, r := oxi(t)
+	a.Local = r
+	a.Runtime = extraAnswers{r, "blog.example", "CNAME", []string{"public.example"}}
+	if _, err := a.Scope(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	w := p.Value{Type: "A", Data: "192.0.2.8", TTL: 60}
+	view, err := a.Read(t.Context(), "blog.example")
+	if err != nil || view.Conflict != "" || len(view.Members) != 0 {
+		t.Fatalf("upstream treated as local: %+v, %v", view, err)
+	}
+	if res := put(t, a, "blog.example", "inside", &w, nil); res.Status != p.Written {
+		t.Fatal(res)
+	}
+	view, err = a.Read(t.Context(), "blog.example")
+	if err != nil || view.Conflict != "" || view.Pending || len(view.Members) != 1 || view.Members[0].Value != w {
+		t.Fatalf("split-horizon verification: %+v, %v", view, err)
+	}
+	w.Data = "192.0.2.9"
+	if res := put(t, a, "blog.example", "inside", &w, nil); res.Status != p.Written {
+		t.Fatal(res)
+	}
+	a.Local = nil
+	view, err = a.Read(t.Context(), "blog.example")
+	if err != nil || view.Conflict == "" || len(view.Members) != 1 {
+		t.Fatalf("missing origin evidence should pause: %+v, %v", view, err)
+	}
+}
+
+func TestPendingReloadDoesNotHideUnrelatedLocalAnswers(t *testing.T) {
+	a, r := oxi(t)
+	// B is an observable local response with no corresponding configured input.
+	local := extraAnswers{r, "b.example", "A", []string{"192.0.2.20"}}
+	a.Local = local
+	a.Runtime = local
+	w := p.Value{Type: "A", Data: "192.0.2.1", TTL: 60}
+	r.failure = "temporarily unavailable"
+	if res := put(t, a, "a.example", "op-a", &w, nil); res.Status != p.Written {
+		t.Fatal(res)
+	}
+	b, err := a.Read(t.Context(), "b.example")
+	if err != nil || b.Conflict == "" || !b.Pending || len(b.Members) != 0 {
+		t.Fatal(b, err)
+	}
+	if res := put(t, a, "b.example", "op-b", &w, nil); res.Status != p.Rejected {
+		t.Fatal(res)
+	}
+}
+
+func TestPendingObservationMatchesLoadedBackup(t *testing.T) {
+	a, r := oxi(t)
+	a.Local = r
+	w := p.Value{Type: "A", Data: "192.0.2.1", TTL: 60}
+	put(t, a, "a.example", "op-a", &w, nil)
+	w.Data = "192.0.2.2"
+	r.failure = "busy"
+	put(t, a, "a.example", "op-a", &w, nil)
+	v, err := a.Read(t.Context(), "a.example")
+	if err != nil || !v.Pending || v.Conflict != "" {
+		t.Fatal(v, err)
+	}
+	a.Local = extraAnswers{r, a.Probe, "TXT", []string{"other-generation"}}
+	if _, err = a.Read(t.Context(), "a.example"); err == nil {
+		t.Fatal("different loaded generations were trusted")
+	}
+	a.Local = extraAnswers{r, a.IdentityName, "TXT", []string{"other-device"}}
+	if _, err = a.Scope(t.Context()); err == nil {
+		t.Fatal("different instances were trusted")
+	}
+	a.Local = r
+	if err = os.WriteFile(a.File+".last-good", []byte("generation.example. 1 IN TXT \"wrong\"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = a.Read(t.Context(), "a.example"); err == nil {
+		t.Fatal("unverified backup was trusted")
+	}
+}
+
+func TestFileClaimsIncludeBackupAndManualAliases(t *testing.T) {
+	a, _ := oxi(t)
+	dir := filepath.Dir(a.File)
+	hand := filepath.Join(dir, "manual.zone")
+	if e := os.WriteFile(hand, nil, 0644); e != nil {
+		t.Fatal(e)
+	}
+	alias := filepath.Join(dir, "alias.zone")
+	if e := os.Symlink(hand, alias); e != nil {
+		t.Fatal(e)
+	}
+	a.ManualZones = []string{alias}
+	writes, e := a.PhysicalKeys(t.Context())
+	if e != nil {
+		t.Fatal(e)
+	}
+	file, _ := filepath.EvalSymlinks(a.File)
+	manual, _ := filepath.EvalSymlinks(hand)
+	if !slices.Contains(writes, "oxidns/file/"+file) || !slices.Contains(writes, "oxidns/file/"+file+".last-good") || !slices.Contains(writes, "oxidns/file/"+file+".candidate") {
+		t.Fatal(writes)
+	}
+	reads, e := a.ReadOnlyKeys()
+	if e != nil || !slices.Equal(reads, []string{"oxidns/file/" + manual}) {
+		t.Fatal(reads, e)
+	}
+	for _, suffix := range []string{".candidate", ".last-good"} {
+		if e = os.Link(hand, a.File+suffix); e != nil {
+			t.Fatal(e)
+		}
+		if _, e = a.PhysicalKeys(t.Context()); e == nil {
+			t.Fatal("reload input aliased to manual file was accepted", suffix)
+		}
+		if e = os.Remove(a.File + suffix); e != nil {
+			t.Fatal(e)
+		}
+	}
+}
+
+func TestRecoverTruncatedBootFileWithLoadedIdentity(t *testing.T) {
+	for _, delayed := range []bool{false, true} {
+		t.Run(fmt.Sprint("delayed-", delayed), func(t *testing.T) {
+			a, r := oxi(t)
+			a.Local = r
+			w := p.Value{Type: "A", TTL: 60, Data: "192.0.2.9"}
+			if delayed {
+				r.failure = "reload receipt missing"
+			}
+			if res := put(t, a, "blog.example", "owned", &w, nil); res.Status != p.Written {
+				t.Fatal(res)
+			}
+			if delayed {
+				if _, err := r.Reload(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				main, err := os.ReadFile(a.File)
+				good, gerr := os.ReadFile(a.File + ".last-good")
+				if err != nil || gerr != nil || string(main) != string(good) {
+					t.Fatal("confirmed boot input not saved")
+				}
+			}
+			if err := os.WriteFile(a.File, nil, 0644); err != nil {
+				t.Fatal(err)
+			}
+			v, err := a.Read(t.Context(), "blog.example")
+			if err != nil || !v.Pending || v.Conflict != "" || len(v.Members) != 1 || v.Members[0].ID != "owned" {
+				t.Fatal(v, err)
+			}
+			input, err := os.ReadFile(a.File)
+			if err != nil || len(input) > 0 {
+				t.Fatal("read changed boot file", err)
+			}
+			if res := put(t, a, "blog.example", "owned", &w, nil); res.Status != p.Written {
+				t.Fatal(res)
+			}
+			v, err = a.Read(t.Context(), "blog.example")
+			if err != nil || v.Pending || len(v.Members) != 1 || v.Members[0].ID != "owned" || len(r.rows) != 1 {
+				t.Fatal(v, err)
+			}
+			if res := put(t, a, "blog.example", "owned", nil, nil); res.Status != p.Written || len(r.rows) != 0 {
+				t.Fatal(res, r.rows)
+			}
+		})
+	}
+}

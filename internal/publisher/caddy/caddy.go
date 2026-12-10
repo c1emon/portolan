@@ -14,6 +14,8 @@ import (
 	"slices"
 	"strings"
 
+	"golang.org/x/net/idna"
+
 	p "github.com/c1emon/portolan/internal/publisher"
 )
 
@@ -99,7 +101,10 @@ func inspect(routes []obj, host, tag string, insert int) (p.View, int) {
 			continue
 		}
 		names := ms[0].TLS.SNI
-		if !slices.Contains(names, host) {
+		if !slices.ContainsFunc(names, func(name string) bool {
+			ascii, err := idna.ToASCII(name)
+			return err == nil && strings.EqualFold(ascii, host)
+		}) {
 			for _, h := range names {
 				if strings.ContainsAny(h, "*{") {
 					firstBarrier = min(firstBarrier, n)

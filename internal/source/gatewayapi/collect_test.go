@@ -64,7 +64,7 @@ func TestAssociations(t *testing.T) {
 	r.Status.Parents[1].Conditions = []meta.Condition{{Type: "Accepted", Status: "False", Reason: "NotAllowedByListeners", ObservedGeneration: 2}}
 	check(2, 0)
 	delete(c.Namespaces["apps"].Labels, "public")
-	check(0, 2)
+	check(0, 0)
 	r.Status.Parents[0].Conditions = r.Status.Parents[1].Conditions
 	check(0, 0)
 }
@@ -92,5 +92,45 @@ func TestScope(t *testing.T) {
 	r.Namespaces = []string{""}
 	if _, e := r.scope(); e == nil {
 		t.Fatal("empty name became cluster-wide")
+	}
+}
+
+func TestNarrowedListenerWithdrawsOnlyUnmatchedHostname(t *testing.T) {
+	c := fixture()
+	listener := &c.Gateways["gw/public"].Spec.Listeners[0]
+	listener.Hostname = ptr(gw.Hostname("a.example.com"))
+	s := c.Collect("sea")
+	if len(s.Waiting) != 0 || len(s.Ready) != 1 || s.Ready[0].Host != "a.example.com" {
+		t.Fatalf("narrowed listener: %+v", s)
+	}
+	listener.Hostname = ptr(gw.Hostname("retired.example.com"))
+	condition := &c.Routes[0].Status.Parents[0].Conditions[0]
+	condition.Status, condition.Reason = meta.ConditionFalse, string(gw.RouteReasonNoMatchingListenerHostname)
+	s = c.Collect("sea")
+	if len(s.Ready)+len(s.Waiting) != 0 {
+		t.Fatalf("confirmed rejection retained old publication: %+v", s)
+	}
+}
+
+func TestRecreatedGatewayResumesWithCurrentProgrammedStatus(t *testing.T) {
+	c := fixture()
+	g := c.Gateways["gw/public"]
+	g.CreationTimestamp = meta.Unix(200, 0)
+	g.Generation = 2
+	r := &c.Routes[0]
+	r.Generation++
+	condition := &r.Status.Parents[0].Conditions[0]
+	condition.ObservedGeneration = r.Generation
+	condition.LastTransitionTime = meta.Unix(100, 0)
+	g.Status.Addresses[0].Value = "192.0.2.35"
+	g.Status.Conditions = []meta.Condition{{Type: string(gw.GatewayConditionProgrammed), Status: meta.ConditionTrue, ObservedGeneration: 1}}
+	s := c.Collect("sea")
+	if len(s.Ready) != 0 || len(s.Waiting) != 1 {
+		t.Fatalf("unconfirmed replacement: %+v", s)
+	}
+	g.Status.Conditions[0].ObservedGeneration = g.Generation
+	s = c.Collect("sea")
+	if len(s.Waiting) != 0 || len(s.Ready) != 2 || !slices.Equal(s.Ready[0].Addresses, []string{"192.0.2.35"}) {
+		t.Fatalf("replacement remained pending: %+v", s)
 	}
 }

@@ -15,6 +15,6 @@
   "connections": {
     "edge":{"url":"http://127.0.0.1:2019","server":"edge","identity":"sea-edge-server","listen":":443","insert":0},
     "public":{"zoneID":"0123456789abcdef0123456789abcdef","credentialRef":"CF_DNS_TOKEN"},
-    "internal":{"url":"http://127.0.0.1:9199/api/reload","resolver":"127.0.0.1:53","identityName":"identity.sea.example.net","identity":"sea-resolver-01","probe":"generation.sea.example.net","file":"/etc/oxidns/rules/portolan.zone","manualZones":["/etc/oxidns/rules/manual.zone"]}
+    "internal":{"url":"http://127.0.0.1:9199/api/reload","resolver":"127.0.0.1:53","localResolver":"127.0.0.1:1053","identityName":"identity.sea.example.net","identity":"sea-resolver-01","probe":"generation.sea.example.net","file":"/etc/oxidns/rules/portolan.zone","manualZones":["/etc/oxidns/rules/manual.zone"]}
   }
 }

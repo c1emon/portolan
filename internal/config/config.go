@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"reflect"
 	"strings"
 	"time"
 
@@ -23,6 +24,7 @@ import (
 
 type Connection struct {
 	URL, CredentialRef, Username, Server, Identity, Listen, ZoneID, File, Resolver, Probe, IdentityName string
+	LocalResolver                                                                                       string
 	Insert                                                                                              *int
 	ManualZones, ManualHosts, ManualAliases                                                             []string
 }
@@ -36,6 +38,21 @@ type Controller struct {
 type Agent struct {
 	Source, Controller, CredentialRef, Database, Kubeconfig string
 	Namespaces                                              []string
+}
+
+// SameTargetScopes permits policy and credential-binding updates during an
+// outage when the configured target connections and management scopes match.
+func (c Controller) SameTargetScopes(next Controller) bool {
+	if !reflect.DeepEqual(c.Connections, next.Connections) || len(c.Platform.Targets) != len(next.Platform.Targets) {
+		return false
+	}
+	for id, t := range c.Platform.Targets {
+		n, ok := next.Platform.Targets[id]
+		if !ok || t.Zone != n.Zone || t.Type != n.Type || t.View != n.View {
+			return false
+		}
+	}
+	return true
 }
 
 func Read(path string, out any) error {
@@ -111,7 +128,14 @@ func (c Controller) Adapters() (map[string]pub.Adapter, error) {
 			if _, _, e := net.SplitHostPort(v.Resolver); e != nil {
 				return nil, fmt.Errorf("invalid view resolver")
 			}
-			out[id] = &oxidns.Adapter{File: v.File, Probe: v.Probe, Identity: v.Identity, IdentityName: v.IdentityName, ManualZones: v.ManualZones, ManualHosts: v.ManualHosts, ManualAliases: v.ManualAliases, Runtime: oxidns.Live{Username: v.Username, URL: v.URL, Token: token, Resolver: v.Resolver, Client: HTTP()}}
+			a := &oxidns.Adapter{File: v.File, Probe: v.Probe, Identity: v.Identity, IdentityName: v.IdentityName, ManualZones: v.ManualZones, ManualHosts: v.ManualHosts, ManualAliases: v.ManualAliases, Runtime: oxidns.Live{Username: v.Username, URL: v.URL, Token: token, Resolver: v.Resolver, Client: HTTP()}}
+			if v.LocalResolver != "" {
+				if _, _, err := net.SplitHostPort(v.LocalResolver); err != nil || v.LocalResolver == v.Resolver {
+					return nil, fmt.Errorf("expected a distinct local-only view resolver")
+				}
+				a.Local = oxidns.Live{Resolver: v.LocalResolver}
+			}
+			out[id] = a
 		default:
 			return nil, fmt.Errorf("unknown publisher type %s", t.Type)
 		}

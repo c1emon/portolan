@@ -37,13 +37,13 @@ type Output struct {
 func output(r plan.Report) Output {
 	o := Output{r, map[string]string{}}
 	for _, s := range r.Steps {
-		if s.Action != "none" {
-			key := s.Key()
-			if s.Action == "adopt" && s.MemberID != "" {
-				key += "/adopt/" + s.MemberID
-			}
-			o.Confirmations[key] = Confirmation(s)
+		key := s.Key()
+		if s.Action == "adopt" && s.MemberID != "" && s.Want != nil {
+			key += "/adopt/" + s.MemberID
+		} else if !executable(s.Action) || !dependencies(s, r) {
+			continue
 		}
+		o.Confirmations[key] = Confirmation(s)
 	}
 	return o
 }
@@ -72,6 +72,10 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		var s p.Snapshot
 		if !decode(&s) {
+			return
+		}
+		if id != s.Source {
+			http.Error(w, "source binding mismatch", http.StatusForbidden)
 			return
 		}
 		if e := a.Engine.Accept(id, s); e != nil {

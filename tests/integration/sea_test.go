@@ -2,6 +2,7 @@ package integration
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -201,6 +202,30 @@ func TestSeaLifecycle(t *testing.T) {
 		t.Fatal("withdrawal failed to converge or changed manual record")
 	}
 }
+func TestSnapshotCredentialMismatchAndVersionConflict(t *testing.T) {
+	l := setup(t)
+	api := &controller.API{Engine: l.engine}
+	api.SetTokens(map[string]string{"first-token": "sea", "second-token": "other"})
+	srv := httptest.NewServer(api)
+	defer srv.Close()
+	db, err := store.Open(filepath.Join(t.TempDir(), "agent.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	reporter := agent.Reporter{DB: db, HTTP: srv.Client(), URL: srv.URL, Token: "second-token"}
+	s := snap(0, route())
+	if err := reporter.Report(l.ctx, s); !errors.Is(err, agent.ErrUnauthorized) {
+		t.Fatalf("snapshot sent with another source's credential: %v", err)
+	}
+	// A stale version sent by the correct source remains a conflict.
+	l.accept(snap(2))
+	reporter.Token = "first-token"
+	if err := reporter.Report(l.ctx, s); err == nil || errors.Is(err, agent.ErrUnauthorized) || !strings.Contains(err.Error(), "409") {
+		t.Fatalf("stale snapshot sent with the matching credential: %v", err)
+	}
+}
+
 func TestAuthenticatedSnapshotsAndRestart(t *testing.T) {
 	l := setup(t)
 	api := &controller.API{Engine: l.engine, Wake: make(chan struct{}, 1)}

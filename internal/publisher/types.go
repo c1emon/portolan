@@ -47,3 +47,9 @@ type Adapter interface {
 	Read(context.Context, string) (View, error)
 	Write(context.Context, Change) Result
 }
+
+// AdoptionVerifier is used by targets that must establish extra ownership
+// evidence during an explicit administrator confirmation.
+type AdoptionVerifier interface {
+	ConfirmAdoption(context.Context, Change) error
+}

@@ -26,8 +26,11 @@ import (
 	p "github.com/c1emon/portolan/internal/publisher"
 )
 
-type Runtime interface {
+type Resolver interface {
 	Query(context.Context, string, string) ([]string, error)
+}
+type Runtime interface {
+	Resolver
 	Reload(context.Context) (invalid bool, err error)
 }
 type Live struct {
@@ -158,6 +161,7 @@ type Adapter struct {
 	File, Probe, IdentityName, Identity     string
 	ManualZones, ManualHosts, ManualAliases []string
 	Runtime                                 Runtime
+	Local                                   Resolver
 	mu                                      sync.Mutex
 }
 
@@ -166,6 +170,12 @@ func (a *Adapter) Scope(ctx context.Context) (string, error) {
 	vs, e := a.Runtime.Query(ctx, a.IdentityName, "TXT")
 	if e != nil || len(vs) != 1 || vs[0] != a.Identity || a.Identity == "" {
 		return "", fmt.Errorf("OxiDNS identity unconfirmed")
+	}
+	if a.Local != nil {
+		local, err := a.Local.Query(ctx, a.IdentityName, "TXT")
+		if err != nil || !slices.Equal(vs, local) {
+			return "", fmt.Errorf("OxiDNS local-only view identity unconfirmed")
+		}
 	}
 	return "oxidns/" + a.Identity, nil
 }
@@ -269,6 +279,23 @@ func atomic(path string, data []byte) error {
 	}
 	return e
 }
+
+// A reload may finish after its HTTP receipt is lost. Keep the staged input
+// alongside the last confirmed input so a read can identify either generation.
+func (a *Adapter) loadedRules(live []string) ([]row, []byte, error) {
+	for _, suffix := range []string{".last-good", ".candidate"} {
+		data, err := os.ReadFile(a.File + suffix)
+		if err != nil {
+			continue
+		}
+		rows, gen, err := parse(data, false, a.Probe)
+		if err == nil && (gen == "" && len(live) == 0 || slices.Equal(live, []string{gen})) {
+			return rows, data, nil
+		}
+	}
+	return nil, nil, fmt.Errorf("saved inputs do not identify the loaded OxiDNS generation")
+}
+
 func (a *Adapter) observe(ctx context.Context, h string) (p.View, []row, []byte, error) {
 	var v p.View
 	data, e := os.ReadFile(a.File)
@@ -284,8 +311,27 @@ func (a *Adapter) observe(ctx context.Context, h string) (p.View, []row, []byte,
 	if e != nil {
 		return v, nil, nil, e
 	}
+	if a.Local != nil {
+		local, err := a.Local.Query(ctx, a.Probe, "TXT")
+		if err != nil || !slices.Equal(local, live) {
+			return v, nil, nil, fmt.Errorf("OxiDNS views disagree on the loaded generation")
+		}
+	}
 	v.Pending = len(rows) > 0 && gen == "" || gen != "" && !slices.Equal(live, []string{gen}) || gen == "" && len(live) > 0
-	all := slices.Clone(rows)
+	loaded := rows
+	if v.Pending {
+		var err error
+		loaded, _, err = a.loadedRules(live)
+		if err != nil {
+			return v, nil, nil, err
+		}
+		if len(bytes.TrimSpace(data)) == 0 && len(live) > 0 {
+			// Portolan writes a generation marker even after the last deletion.
+			// A truncated boot file therefore needs repair from live identities.
+			rows = loaded
+		}
+	}
+	var manual []p.Member
 	for _, f := range a.ManualZones {
 		b, e := os.ReadFile(f)
 		if e != nil {
@@ -295,12 +341,7 @@ func (a *Adapter) observe(ctx context.Context, h string) (p.View, []row, []byte,
 		if e != nil {
 			return v, nil, nil, e
 		}
-		all = append(all, rs...)
-	}
-	for _, r := range all {
-		if r.host == h {
-			v.Members = append(v.Members, r.m)
-		}
+		manual = append(manual, membersAt(rs, h)...)
 	}
 	for _, files := range []struct {
 		paths []string
@@ -311,13 +352,12 @@ func (a *Adapter) observe(ctx context.Context, h string) (p.View, []row, []byte,
 			if e != nil {
 				return v, nil, nil, e
 			}
-			v.Members = append(v.Members, ms...)
+			manual = append(manual, ms...)
 		}
 	}
-	for _, external := range v.Members {
-		if !external.ManualOnly {
-			continue
-		}
+	v.Members = append(membersAt(rows, h), manual...)
+	active := append(membersAt(loaded, h), manual...)
+	for _, external := range manual {
 		for _, local := range rows {
 			if local.host == h && (local.m.Type == external.Type || local.m.Type == "CNAME" || external.Type == "CNAME") {
 				v.Conflict = "manual DNS rule still overlaps the managed file"
@@ -325,13 +365,8 @@ func (a *Adapter) observe(ctx context.Context, h string) (p.View, []row, []byte,
 		}
 	}
 	for _, t := range a.Types() {
-		var want []string
-		for _, m := range v.Members {
-			if m.Type == t {
-				want = append(want, m.Data)
-			}
-		}
-		slices.Sort(want)
+		want := valuesOf(v.Members, t)
+		expectedLocal := valuesOf(active, t)
 		got, e := a.Runtime.Query(ctx, h, t)
 		if e != nil {
 			return v, nil, nil, e
@@ -339,13 +374,43 @@ func (a *Adapter) observe(ctx context.Context, h string) (p.View, []row, []byte,
 		if len(want) > 0 && !slices.Equal(want, got) {
 			v.Pending = true
 		}
-		if len(want) == 0 && len(got) > 0 && !v.Pending {
-			for _, x := range got {
-				v.Members = append(v.Members, p.Member{ID: "answer:" + t + ":" + x, ManualOnly: true, Value: p.Value{Type: t, Data: x}})
+		// The client-facing resolver can legitimately forward an otherwise
+		// empty local type. A local-only query isolates local rule effects.
+		// Without that evidence an unexplained answer must pause the name.
+		local := got
+		if a.Local != nil {
+			local, e = a.Local.Query(ctx, h, t)
+			if e != nil {
+				return v, nil, nil, e
 			}
+		}
+		if len(local) > 0 && !slices.Equal(local, expectedLocal) {
+			v.Conflict = fmt.Sprintf("unattributed %s answer for %s", t, h)
+		}
+		if len(expectedLocal) > 0 && !slices.Equal(local, expectedLocal) {
+			v.Pending = true
 		}
 	}
 	return v, rows, data, nil
+}
+func membersAt(rows []row, host string) []p.Member {
+	var members []p.Member
+	for _, r := range rows {
+		if r.host == host {
+			members = append(members, r.m)
+		}
+	}
+	return members
+}
+func valuesOf(members []p.Member, typ string) []string {
+	var values []string
+	for _, m := range members {
+		if m.Type == typ {
+			values = append(values, m.Data)
+		}
+	}
+	slices.Sort(values)
+	return values
 }
 func (a *Adapter) Read(ctx context.Context, h string) (p.View, error) {
 	a.mu.Lock()
@@ -353,14 +418,38 @@ func (a *Adapter) Read(ctx context.Context, h string) (p.View, error) {
 	v, _, _, e := a.observe(ctx, h)
 	return v, e
 }
+
+// Equal answers cannot distinguish an old loaded manual rule from its
+// replacement in the dedicated file. Reload the current inputs only on
+// explicit adoption, then check that the selected rule and answer still match.
+func (a *Adapter) ConfirmAdoption(ctx context.Context, c p.Change) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if _, err := a.Scope(ctx); err != nil {
+		return err
+	}
+	if c.Want == nil || c.ID == "" || c.Before.Conflict != "" {
+		return fmt.Errorf("OxiDNS adoption pending: selected observation is unconfirmed")
+	}
+	res := a.write(ctx, c, true)
+	if res.Status != p.Written {
+		return fmt.Errorf("OxiDNS adoption pending: %s", res.Reason)
+	}
+	return nil
+}
+
 func (a *Adapter) Write(ctx context.Context, c p.Change) p.Result {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	return a.write(ctx, c, false)
+}
+
+func (a *Adapter) write(ctx context.Context, c p.Change, adoption bool) p.Result {
 	if rt, ok := a.Runtime.(interface{ Idle(context.Context) error }); ok && rt.Idle(ctx) != nil {
 		return p.Result{Status: p.Rejected, Reason: "reload in progress or status unavailable"}
 	}
 	v, rows, old, e := a.observe(ctx, c.Host)
-	if e != nil || !reflect.DeepEqual(v, c.Before) {
+	if e != nil || v.Conflict != "" || !reflect.DeepEqual(v, c.Before) {
 		return p.Result{Status: p.Rejected, Reason: "OxiDNS observation changed"}
 	}
 	if c.Host == a.Probe || c.Host == a.IdentityName {
@@ -372,19 +461,29 @@ func (a *Adapter) Write(ctx context.Context, c p.Change) p.Result {
 	if e != nil {
 		return p.Result{Status: p.Rejected, Reason: "runtime generation unavailable"}
 	}
-	changed := false
-	if v.Revision == "" && len(loaded) == 0 || slices.Equal(loaded, []string{v.Revision}) {
-		if e = atomic(backup, old); e != nil {
-			return p.Result{Status: p.Rejected, Reason: "cannot save last loaded rules"}
+	if adoption && !slices.ContainsFunc(rows, func(r row) bool {
+		return r.host == c.Host && r.m.ID == c.ID && r.m.Value == *c.Want
+	}) {
+		return p.Result{Status: p.Rejected, Reason: "selected rule missing from dedicated file"}
+	}
+	if adoption && v.Pending {
+		// A previous explicit verification may have staged a marker without
+		// loading it. Retry only a generation-only change with saved evidence
+		// on both sides; never load a pending edit to another record.
+		baseline, _, err := a.loadedRules(loaded)
+		staged, stageErr := os.ReadFile(a.File + ".candidate")
+		if err != nil || stageErr != nil || v.Revision == "" || slices.Equal(loaded, []string{v.Revision}) ||
+			!bytes.Equal(staged, old) || !slices.Equal(baseline, rows) {
+			return p.Result{Status: p.Rejected, Reason: "selected observation is unconfirmed"}
 		}
-	} else {
-		good, e := os.ReadFile(backup)
+	}
+	changed := adoption || len(bytes.TrimSpace(old)) == 0 && len(loaded) > 0
+	good := old
+	if !(v.Revision == "" && len(loaded) == 0 || slices.Equal(loaded, []string{v.Revision})) {
+		var baseline []row
+		baseline, good, e = a.loadedRules(loaded)
 		if e != nil {
 			return p.Result{Status: p.Rejected, Reason: "last loaded rules unavailable"}
-		}
-		baseline, _, e := parse(good, false, a.Probe)
-		if e != nil {
-			return p.Result{Status: p.Rejected, Reason: "invalid last loaded rules"}
 		}
 		// Start from the last loaded rows. Replay only file edits still authorized
 		// by the current plan, retaining the selected member for the edit below.
@@ -416,7 +515,7 @@ func (a *Adapter) Write(ctx context.Context, c p.Change) p.Result {
 				merged = append(merged, r)
 			}
 		}
-		changed = !slices.Equal(merged, rows)
+		changed = changed || !slices.Equal(merged, rows)
 		rows = merged
 	}
 	idx := slices.IndexFunc(rows, func(r row) bool { return r.host == c.Host && r.m.ID == c.ID })
@@ -442,12 +541,20 @@ func (a *Adapter) Write(ctx context.Context, c p.Change) p.Result {
 		rows[idx].m.Value = *c.Want
 		changed = true
 	}
+	if e = atomic(backup, good); e != nil {
+		return p.Result{Status: p.Rejected, Reason: "cannot save last loaded rules"}
+	}
+	gen := v.Revision
+	candidate := old
 	if changed {
-		gen := rand.Text()
-		candidate := render(rows, a.Probe, gen)
+		gen = rand.Text()
+		candidate = render(rows, a.Probe, gen)
 		parsed, g, e := parse(candidate, false, a.Probe)
 		if e != nil || g != gen || !reflect.DeepEqual(parsed, rows) && !(len(rows) == 0 && len(parsed) == 0) {
 			return p.Result{Status: p.Rejected, Reason: "candidate validation failed"}
+		}
+		if e = atomic(a.File+".candidate", candidate); e != nil {
+			return p.Result{Status: p.Rejected, Reason: "cannot stage reload candidate"}
 		}
 		if e = atomic(a.File, candidate); e != nil {
 			return p.Result{Status: p.Rejected, Reason: "file replacement failed"}
@@ -472,7 +579,26 @@ func (a *Adapter) Write(ctx context.Context, c p.Change) p.Result {
 			}
 			return p.Result{Status: p.Unknown, Reason: "rollback unconfirmed"}
 		}
+		if adoption {
+			return p.Result{Status: p.Unknown, Reason: "adoption reload unconfirmed"}
+		}
 		return p.Result{Status: p.Written, ID: id, Reason: "file installed; reload unconfirmed"}
+	}
+	after, _, disk, err := a.observe(ctx, c.Host)
+	if err == nil && after.Revision == gen && !after.Pending && after.Conflict == "" && bytes.Equal(disk, candidate) {
+		if err = atomic(backup, candidate); err != nil {
+			return p.Result{Status: p.Unknown, Reason: "cannot save confirmed boot rules"}
+		}
+		if adoption {
+			expected := c.Before
+			expected.Revision = gen
+			expected.Pending = false
+			if _, err = a.Scope(ctx); err != nil || !reflect.DeepEqual(after, expected) {
+				return p.Result{Status: p.Unknown, Reason: "adoption observation changed"}
+			}
+		}
+	} else if adoption {
+		return p.Result{Status: p.Unknown, Reason: "adoption generation or answer unconfirmed"}
 	}
 	return p.Result{Status: p.Written, ID: id, Reason: "verify DNS answers and loaded generation"}
 }
@@ -482,6 +608,26 @@ func (a *Adapter) Binding() string {
 		key += "|" + l.URL + "|" + l.Resolver
 	}
 	return key
+}
+
+// ReadOnlyKeys identifies source files shared by independent instances. A
+// reader can coexist with other readers but never with a primary/backup writer.
+func (a *Adapter) ReadOnlyKeys() ([]string, error) {
+	var keys []string
+	for _, files := range [][]string{a.ManualZones, a.ManualHosts, a.ManualAliases} {
+		for _, file := range files {
+			path, err := filepath.EvalSymlinks(file)
+			if err != nil {
+				return nil, err
+			}
+			path, err = filepath.Abs(path)
+			if err != nil {
+				return nil, err
+			}
+			keys = append(keys, "oxidns/file/"+path)
+		}
+	}
+	return keys, nil
 }
 
 // PhysicalKeys rejects multiple writers of one file or reload endpoint even
@@ -499,26 +645,33 @@ func (a *Adapter) PhysicalKeys(ctx context.Context) ([]string, error) {
 	if e != nil || !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("expected dedicated regular rule file")
 	}
+	infos := []os.FileInfo{info}
+	keys := []string{"oxidns/file/" + path}
+	for _, suffix := range []string{".last-good", ".candidate"} {
+		name := path + suffix
+		fi, err := os.Lstat(name)
+		if err != nil && !os.IsNotExist(err) {
+			return nil, err
+		}
+		if fi != nil {
+			if !fi.Mode().IsRegular() || slices.ContainsFunc(infos, func(i os.FileInfo) bool { return os.SameFile(i, fi) }) {
+				return nil, fmt.Errorf("expected separate regular reload files")
+			}
+			infos = append(infos, fi)
+		}
+		keys = append(keys, "oxidns/file/"+name)
+	}
 	for _, files := range [][]string{a.ManualZones, a.ManualHosts, a.ManualAliases} {
 		for _, file := range files {
 			manual, e := os.Stat(file)
 			if e != nil {
 				return nil, e
 			}
-			if os.SameFile(info, manual) {
-				return nil, fmt.Errorf("managed file overlaps manual rules")
-			}
-			resolved, e := filepath.EvalSymlinks(file)
-			if e != nil {
-				return nil, e
-			}
-			abs, e := filepath.Abs(resolved)
-			if e != nil || abs == path+".last-good" {
-				return nil, fmt.Errorf("backup overlaps manual rules")
+			if slices.ContainsFunc(infos, func(i os.FileInfo) bool { return os.SameFile(i, manual) }) {
+				return nil, fmt.Errorf("reload file overlaps manual rules")
 			}
 		}
 	}
-	keys := []string{"oxidns/file/" + path}
 	if l, ok := a.Runtime.(Live); ok {
 		u, e := url.Parse(l.URL)
 		if e != nil {

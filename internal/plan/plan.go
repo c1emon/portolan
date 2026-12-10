@@ -58,7 +58,9 @@ type Input struct {
 	Waiting   map[Association]bool
 }
 
-func Logical(c Claim) string { return c.Gateway + "/" + c.Listener + "/" + c.Host }
+func entranceKey(gateway, listener, host string) string { return gateway + "/" + listener + "/" + host }
+func Logical(c Claim) string                            { return entranceKey(c.Gateway, c.Listener, c.Host) }
+func (r Reference) Entrance(host string) string         { return entranceKey(r.Gateway, r.Listener, host) }
 
 func disagreement(a, b Intent) string {
 	var fields []string
@@ -91,19 +93,16 @@ func Build(in Input) Report {
 	slices.SortFunc(claims, func(a, b Claim) int {
 		return slices.Compare([]string{a.Source, a.Object, a.Parent, a.Host}, []string{b.Source, b.Object, b.Parent, b.Host})
 	})
-	owners := map[string]string{}
-	competing := map[string]bool{}
-	for _, c := range claims {
-		key := Logical(c)
-		if prev := owners[key]; prev != "" && prev != c.Source {
-			competing[key] = true
-		}
-		owners[key] = c.Source
-	}
 	hold := func(c Claim, why string) {
 		report.Issues = append(report.Issues, fmt.Sprintf("%s %s %s: %s", c.Source, c.Object, c.Host, why))
 		for k, i := range in.Inventory {
 			for _, r := range i.Refs {
+				// Existing databases can contain references from before the
+				// transfer and inventory updates were made atomic.
+				if in.Owners[Logical(c)] == c.Source && r.Gateway == c.Gateway && r.Listener == c.Listener && i.Host == c.Host && r.Source != c.Source {
+					held[k] = why
+					continue
+				}
 				if r.Source == c.Source && r.Object == c.Object && r.Parent == c.Parent && i.Host == c.Host {
 					if pol, ok := in.Platform.Policies[r.Policy]; !ok || !pol.Retired {
 						held[k] = why
@@ -112,14 +111,19 @@ func Build(in Input) Report {
 			}
 		}
 	}
+	type resolvedClaim struct {
+		entry   string
+		intents []Intent
+	}
+	var resolved []resolvedClaim
+	sources := map[string]string{}
+	competing := map[string]bool{}
+	ownerRefs := map[string][]Reference{}
 	for _, c := range claims {
-		owner := in.Owners[Logical(c)]
+		entry := Logical(c)
+		owner := in.Owners[entry]
 		if owner != "" && owner != c.Source {
 			report.Issues = append(report.Issues, fmt.Sprintf("%s %s ignored after transfer to %s", c.Source, Logical(c), owner))
-			continue
-		}
-		if in.Waiting[Association{c.Source, c.Ref}] {
-			hold(c, "source association awaiting confirmation")
 			continue
 		}
 		name, e := in.Platform.Select(c)
@@ -133,9 +137,26 @@ func Build(in Input) Report {
 			hold(c, e.Error())
 			continue
 		}
-		for _, v := range intents {
+		if owner == c.Source {
+			ownerRefs[entry] = append(ownerRefs[entry], c.Reference(name))
+		}
+		if len(intents) == 0 {
+			continue
+		}
+		if previous, ok := sources[entry]; ok && previous != c.Source {
+			competing[entry] = true
+		}
+		sources[entry] = c.Source
+		if in.Waiting[Association{c.Source, c.Ref}] {
+			hold(c, "source association awaiting confirmation")
+			continue
+		}
+		resolved = append(resolved, resolvedClaim{entry: entry, intents: intents})
+	}
+	for _, c := range resolved {
+		for _, v := range c.intents {
 			k := Group(v.Target, v.Host) + "/" + v.Type
-			if competing[Logical(c)] && owner == "" {
+			if competing[c.entry] {
 				conflict[k] = "competing sources for logical entrance"
 			}
 			if old, ok := groups[k]; ok {
@@ -164,8 +185,34 @@ func Build(in Input) Report {
 		}
 	}
 	for k, old := range in.Inventory {
+		for _, r := range old.Refs {
+			if competing[r.Entrance(old.Host)] {
+				held[k] = "competing sources for logical entrance"
+			}
+		}
 		if _, ok := expected[k]; !ok {
 			old.Want = nil
+			// Old databases may have the explicit owner but still carry its
+			// predecessor's references. Never clean under the superseded policy.
+			var refs []Reference
+			for _, r := range old.Refs {
+				entry := r.Entrance(old.Host)
+				if owner := in.Owners[entry]; owner != "" && r.Source != owner {
+					if len(ownerRefs[entry]) == 0 {
+						held[k] = "current owner's cleanup authority unavailable"
+						refs = append(refs, r)
+						continue
+					}
+					for _, current := range ownerRefs[entry] {
+						if !slices.Contains(refs, current) {
+							refs = append(refs, current)
+						}
+					}
+				} else {
+					refs = append(refs, r)
+				}
+			}
+			old.Refs = refs
 			mode := ""
 			for _, r := range old.Refs {
 				policy := r.Policy

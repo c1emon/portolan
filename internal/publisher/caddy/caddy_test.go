@@ -80,3 +80,20 @@ func TestActiveListenerAndOrdering(t *testing.T) {
 		t.Fatal("wrong listener accepted")
 	}
 }
+
+func TestEquivalentSNIShadow(t *testing.T) {
+	for _, pair := range [][2]string{{"BLOG.EXAMPLE.COM", "blog.example.com"}, {"bücher.example", "xn--bcher-kva.example"}} {
+		t.Run(pair[1], func(t *testing.T) {
+			first := route(pair[0], "192.0.2.1:443", "operator")
+			active := route(pair[1], "192.0.2.99:443", "portolan-later")
+			v, _ := inspect([]obj{first, active}, pair[1], "rev", 0)
+			if v.Conflict == "" {
+				t.Fatalf("duplicate SNI verified: %+v", v)
+			}
+			v, i := inspect([]obj{first}, pair[1], "rev", 0)
+			if i != 0 || v.Conflict != "" || len(v.Members) != 1 || v.Members[0].ID != "operator" {
+				t.Fatalf("existing SNI hidden from adoption: %+v", v)
+			}
+		})
+	}
+}
