@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/c1emon/portolan/internal/config"
 )
@@ -161,6 +162,9 @@ func (r *Reader) execute(req *http.Request, limit int64, dest any) error {
 	}
 	if err != nil {
 		return responseError(err)
+	}
+	if !utf8.Valid(body) {
+		return errors.New("invalid UTF-8 in JSON response")
 	}
 	dec := json.NewDecoder(bytes.NewReader(body))
 	if err := dec.Decode(dest); err != nil {
