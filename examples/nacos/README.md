@@ -6,7 +6,7 @@
 2. 为该 Agent 设置独立的来源 ID、持久数据库路径及 Controller 凭据。在 Controller 的 `sourceCredentials` 增加 `"infra-nacos":"PORTOLAN_NACOS_SOURCE_TOKEN"`，将该变量注入两个进程。参考 [Controller 配置](../file/controller.json)，给新来源添加入口绑定，按需指定可用后端及策略。为由 Nacos 定义的后端在 `platform.backendSources` 指定相应来源。测试时使用独立的后端和域名。
 3. 从仓库根目录运行 `go build ./cmd/portolan` 和 `./portolan agent examples/nacos/agent.json`。首次读取立即进行，之后按 `pollSeconds` 重读（默认 10 秒）。每次读取成功均重新校验；同义文档重报沿用原版本。令牌过期或服务明确拒绝鉴权后，下一轮重新登录。配置删除、请求超时和服务端 5xx 时，下一轮继续使用有效令牌。
 
-登录和配置读取的 JSON 响应体上限分别为 64 KiB 和 8 MiB，包含外层 JSON 及元数据。响应超限、含重复字段或含非法 UTF-8 字节时，Agent 记录读取失败，保留上次快照。
+登录和配置读取的 JSON 响应体上限分别为 64 KiB 和 8 MiB，包含外层 JSON 及元数据。响应超限、含重复字段、含非法 UTF-8 字节或正文含未配对的 Unicode 代理转义时，Agent 记录读取失败，保留上次快照。
 
 每个有效文档都是完整快照。仅提供非空 `backends` 会撤回该来源之前的域名声明，仅提供非空 `publications` 会撤回其后端定义。同时显式写出 `backends: []` 和 `publications: []` 会撤回两类对象。删除配置项、发布空字符串或任一条目无效时，本轮不上报，Controller 保留上次状态。
 
@@ -20,6 +20,7 @@
 | --- | --- |
 | `round=1 stage=read result=failed valid_config=false confirmed_version=0` | 首次登录或读取失败。查看同一行的 `reason`，Agent 在下一轮重试。 |
 | `stage=validate result=failed confirmed_version=7` | 已取得内容，YAML 校验失败。原因包含文档或条目位置。 |
+| `stage=read result=superseded attempted_version=0` | 配置热重载中断了正在进行的登录或配置读取，该轮没有提交快照。 |
 | `stage=report result=superseded attempted_version=0` | 配置热重载替换了采集器，该轮已校验的快照尚未提交，最近确认版本保持原值。 |
 | `stage=report result=not_accepted attempted_version=8 confirmed_version=7` | 本地准备失败或 Controller 明确拒绝；具体原因见 `reason`。 |
 | `stage=report result=receipt_unknown attempted_version=8 confirmed_version=7` | v8 可能已经到达 Controller，同义重报继续使用 v8。 |

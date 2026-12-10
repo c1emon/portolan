@@ -345,23 +345,36 @@ func TestNacosRedirectStopsBeforeReport(t *testing.T) {
 	}
 }
 
-func TestNacosPendingDeliveryCancellation(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/login") {
-			_, _ = w.Write([]byte(`{"accessToken":"fixture","tokenTtl":100}`))
-			return
-		}
-		_, _ = w.Write([]byte(`{"code":0,"data":{"content":"backends: []\npublications: []"}}`))
-	}))
-	defer server.Close()
+func TestNacosInFlightCancellation(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		cause error
+		name, pendingAt, stage string
+		cause                  error
 	}{
-		{"reload", errSourceReplaced},
-		{"shutdown", context.Canceled},
+		{"reload during login", "login", "read", errSourceReplaced},
+		{"reload during config read", "config", "read", errSourceReplaced},
+		{"shutdown during config read", "config", "read", context.Canceled},
+		{"reload during delivery", "delivery", "report", errSourceReplaced},
+		{"shutdown during delivery", "delivery", "report", context.Canceled},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			pending := make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				login := strings.HasSuffix(r.URL.Path, "/login")
+				if login {
+					_ = r.ParseForm()
+				}
+				if login && tc.pendingAt == "login" || !login && tc.pendingAt == "config" {
+					close(pending)
+					<-r.Context().Done()
+					return
+				}
+				if login {
+					_, _ = w.Write([]byte(`{"accessToken":"fixture","tokenTtl":100}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{"code":0,"data":{"content":"backends: []\npublications: []"}}`))
+			}))
+			defer server.Close()
 			cfg := exampleNacos(t)
 			cfg.Nacos.URL = server.URL
 			db, err := store.Open(cfg.Database)
@@ -376,10 +389,13 @@ func TestNacosPendingDeliveryCancellation(t *testing.T) {
 			d := &pollDiagnostics{confirmed: 7}
 			ctx, cancel := context.WithCancelCause(t.Context())
 			defer cancel(nil)
-			pending := make(chan struct{})
 			done := make(chan error, 1)
 			go func() {
 				done <- src.nacos.watch(ctx, d, func(p.Snapshot, pollAttempt) error {
+					if tc.pendingAt != "delivery" {
+						t.Error("snapshot delivered during pending read")
+						return errors.New("unexpected delivery")
+					}
 					close(pending)
 					<-ctx.Done()
 					return ctx.Err()
@@ -388,18 +404,18 @@ func TestNacosPendingDeliveryCancellation(t *testing.T) {
 			select {
 			case <-pending:
 			case <-time.After(3 * time.Second):
-				t.Fatal("validated snapshot did not reach delivery")
+				t.Fatalf("poll did not reach %s", tc.pendingAt)
 			}
 			cancel(tc.cause)
 			if err := <-done; !errors.Is(err, context.Canceled) {
 				t.Fatalf("watch exited with %v", err)
 			}
-			if !d.valid || d.confirmed != 7 {
-				t.Fatal("delivery cancellation changed document or receipt state")
+			if d.valid != (tc.pendingAt == "delivery") || d.confirmed != 7 {
+				t.Fatal("cancellation changed document or receipt state")
 			}
 			if tc.cause == errSourceReplaced {
 				o := d.latest
-				if o.round != 1 || o.coordinate != src.nacos.coordinate || o.stage != "report" || o.result != "superseded" || o.reason != tc.cause.Error() || o.version != 0 {
+				if o.round != 1 || o.coordinate != src.nacos.coordinate || o.stage != tc.stage || o.result != "superseded" || o.reason != tc.cause.Error() || o.version != 0 {
 					t.Fatalf("unexpected superseded outcome: %+v", o)
 				}
 			} else if d.latest.round != 0 {

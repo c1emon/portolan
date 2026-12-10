@@ -116,6 +116,7 @@ func (n *nacosSource) watch(ctx context.Context, d *pollDiagnostics, send func(p
 		content, err := n.reader.Read(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
+				d.canceled(ctx, a, "read")
 				return ctx.Err()
 			}
 			d.finish(a, "read", "failed", err.Error(), 0, false)
@@ -127,9 +128,7 @@ func (n *nacosSource) watch(ctx context.Context, d *pollDiagnostics, send func(p
 				d.observedValid()
 				s.Source, s.Path = n.source, n.coordinate
 				if err := send(s, a); err != nil {
-					if errors.Is(context.Cause(ctx), errSourceReplaced) {
-						d.finish(a, "report", "superseded", errSourceReplaced.Error(), 0, false)
-					}
+					d.canceled(ctx, a, "report")
 					return err
 				}
 			}
@@ -141,6 +140,12 @@ func (n *nacosSource) watch(ctx context.Context, d *pollDiagnostics, send func(p
 		}
 	}
 	return ctx.Err()
+}
+
+func (d *pollDiagnostics) canceled(ctx context.Context, a pollAttempt, stage string) {
+	if errors.Is(context.Cause(ctx), errSourceReplaced) {
+		d.finish(a, stage, "superseded", errSourceReplaced.Error(), 0, false)
+	}
 }
 
 func (d *pollDiagnostics) report(a pollAttempt, version uint64, err error) {
