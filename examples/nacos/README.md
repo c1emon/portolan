@@ -4,7 +4,9 @@
 
 1. 在 [agent.json](agent.json) 中填写 Nacos 的服务地址（含部署上下文路径）、命名空间 ID、组名和 Data ID。为读取账号授予该配置所需的只读权限，向 Agent 进程注入 `usernameRef` 和 `passwordRef` 指定的两个环境变量。登录及配置读取共用 15 秒请求超时，远端连接使用受信 HTTPS。
 2. 为该 Agent 设置独立的来源 ID、持久数据库路径及 Controller 凭据。在 Controller 的 `sourceCredentials` 增加 `"infra-nacos":"PORTOLAN_NACOS_SOURCE_TOKEN"`，将该变量注入两个进程。参考 [Controller 配置](../file/controller.json)，给新来源添加入口绑定，按需指定可用后端及策略。为由 Nacos 定义的后端在 `platform.backendSources` 指定相应来源。测试时使用独立的后端和域名。
-3. 从仓库根目录运行 `go build ./cmd/portolan` 和 `./portolan agent examples/nacos/agent.json`。首次读取立即进行，之后按 `pollSeconds` 重读（默认 10 秒）。每次读取成功均重新校验；同义文档重报沿用原版本。令牌过期后自动重新登录。
+3. 从仓库根目录运行 `go build ./cmd/portolan` 和 `./portolan agent examples/nacos/agent.json`。首次读取立即进行，之后按 `pollSeconds` 重读（默认 10 秒）。每次读取成功均重新校验；同义文档重报沿用原版本。令牌过期或服务明确拒绝鉴权后，下一轮重新登录。配置删除、请求超时和服务端 5xx 时，下一轮继续使用有效令牌。
+
+登录和配置读取的 JSON 响应体上限分别为 64 KiB 和 8 MiB，包含外层 JSON 及元数据。超限或含重复字段时，Agent 记录读取失败，保留上次快照。
 
 每个有效文档都是完整快照。仅提供非空 `backends` 会撤回该来源之前的域名声明，仅提供非空 `publications` 会撤回其后端定义。同时显式写出 `backends: []` 和 `publications: []` 会撤回两类对象。删除配置项、发布空字符串或任一条目无效时，本轮不上报，Controller 保留上次状态。
 

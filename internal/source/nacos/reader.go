@@ -2,6 +2,7 @@
 package nacos
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -16,6 +17,11 @@ import (
 	"time"
 
 	"github.com/c1emon/portolan/internal/config"
+)
+
+const (
+	maxLoginResponse  = 64 << 10
+	maxConfigResponse = 8 << 20
 )
 
 // Reader owns the login session for a single sequential polling loop.
@@ -64,17 +70,14 @@ func (r *Reader) Read(ctx context.Context) (string, error) {
 		Code *int
 		Data json.RawMessage
 	}
-	// Reauthenticate on the next poll after a failed query. This also recovers
-	// when the server invalidates a token ahead of its advertised expiration.
-	if err := r.execute(req, &response); err != nil {
-		r.token = ""
+	if err := r.execute(req, maxConfigResponse, &response); err != nil {
 		return "", fmt.Errorf("Nacos read: %w", err)
 	}
 	if response.Code == nil {
 		return "", errors.New("Nacos read: missing response code")
 	}
 	if *response.Code != 0 {
-		r.token = ""
+		r.invalidateIfAuthFailure(*response.Code)
 		return "", fmt.Errorf("Nacos read: API code %d", *response.Code)
 	}
 	var data struct {
@@ -86,12 +89,14 @@ func (r *Reader) Read(ctx context.Context) (string, error) {
 	if err := json.Unmarshal(response.Data, &data); err != nil {
 		return "", errors.New("Nacos read: expected configuration object")
 	}
+	if data.ResultCode != nil {
+		r.invalidateIfAuthFailure(*data.ResultCode)
+	}
 	if data.ErrorCode != nil && *data.ErrorCode != 0 {
-		r.token = ""
+		r.invalidateIfAuthFailure(*data.ErrorCode)
 		return "", fmt.Errorf("Nacos read: configuration error %d", *data.ErrorCode)
 	}
 	if data.ResultCode != nil && *data.ResultCode != http.StatusOK {
-		r.token = ""
 		return "", fmt.Errorf("Nacos read: configuration result %d", *data.ResultCode)
 	}
 	if data.Success != nil && !*data.Success {
@@ -116,7 +121,7 @@ func (r *Reader) login(ctx context.Context) error {
 		Code        *int
 	}
 	start := time.Now()
-	if err := r.execute(req, &response); err != nil {
+	if err := r.execute(req, maxLoginResponse, &response); err != nil {
 		return err
 	}
 	if response.Code != nil && *response.Code != 0 {
@@ -133,16 +138,31 @@ func (r *Reader) login(ctx context.Context) error {
 	return nil
 }
 
-func (r *Reader) execute(req *http.Request, dest any) error {
+// 10001 is the Nacos v3 authentication/authorization failure code.
+func (r *Reader) invalidateIfAuthFailure(code int) {
+	if code == http.StatusUnauthorized || code == http.StatusForbidden || code == 10001 {
+		r.token = ""
+	}
+}
+
+func (r *Reader) execute(req *http.Request, limit int64, dest any) error {
 	resp, err := r.client.Do(req)
 	if err != nil {
 		return transportError(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		r.invalidateIfAuthFailure(resp.StatusCode)
 		return fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	dec := json.NewDecoder(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if int64(len(body)) > limit {
+		return fmt.Errorf("response exceeds %d bytes", limit)
+	}
+	if err != nil {
+		return responseError(err)
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
 	if err := dec.Decode(dest); err != nil {
 		return responseError(err)
 	}
@@ -151,6 +171,9 @@ func (r *Reader) execute(req *http.Request, dest any) error {
 			return responseError(err)
 		}
 		return errors.New("unexpected additional JSON response")
+	}
+	if err := config.CheckUniqueJSONKeys(body); err != nil {
+		return errors.New("ambiguous JSON response: duplicate field")
 	}
 	return nil
 }

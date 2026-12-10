@@ -75,6 +75,11 @@ func TestReadAndReauthenticate(t *testing.T) {
 func TestProtocolErrorsAndEmptyContent(t *testing.T) {
 	for _, tc := range []struct{ name, login, config, want string }{
 		{"empty content", validLogin, `{"code":0,"data":{"content":""}}`, ""},
+		{"duplicate status", validLogin, `{"code":300,"CODE":0,"data":{"content":"secret-body"}}`, "duplicate field"},
+		{"duplicate data", validLogin, `{"code":0,"data":null,"data":{"content":"secret-body"}}`, "duplicate field"},
+		{"duplicate content", validLogin, `{"code":0,"data":{"content":"secret-body","conte\u006et":""}}`, "duplicate field"},
+		{"duplicate result", validLogin, `{"code":0,"data":{"success":false,"ſuccess":true,"content":"secret-body"}}`, "duplicate field"},
+		{"duplicate token", `{"accessToken":"secret-first","AccessToken":"secret-last","tokenTtl":5}`, "", "duplicate field"},
 		{"missing code", validLogin, `{"data":{"content":"secret-body"}}`, "missing response code"},
 		{"remote error", validLogin, `{"code":300,"message":"secret-body","data":"secret-body"}`, "API code 300"},
 		{"nested error", validLogin, `{"code":0,"data":{"resultCode":500,"errorCode":300,"content":"secret-body"}}`, "error 300"},
@@ -213,8 +218,93 @@ func TestCancellationAndTimeout(t *testing.T) {
 				if !errors.Is(err, want) {
 					t.Fatalf("unexpected termination: %v", err)
 				}
+				if want == context.DeadlineExceeded && reader.token == "" {
+					t.Fatal("read timeout discarded the current login")
+				}
 			case <-time.After(3 * time.Second):
 				t.Fatal("request did not stop")
+			}
+		})
+	}
+}
+
+func TestResponseSizeBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		path  string
+		body  string
+		limit int
+	}{{loginPath, validLogin, maxLoginResponse}, {readPath, validConfig, maxConfigResponse}} {
+		t.Run(tc.path, func(t *testing.T) {
+			var calls atomic.Int32
+			atLimit := tc.body + strings.Repeat(" ", tc.limit-len(tc.body))
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == tc.path {
+					w.(http.Flusher).Flush() // chunked response without a declared size
+					io.WriteString(w, atLimit)
+					if calls.Add(1) == 1 {
+						io.WriteString(w, " ")
+					}
+					return
+				}
+				if r.URL.Path == loginPath {
+					io.WriteString(w, validLogin)
+				} else {
+					io.WriteString(w, validConfig)
+				}
+			}))
+			defer server.Close()
+			reader := forServer(t, server.URL)
+			doc, err := reader.Read(t.Context())
+			if doc != "" || err == nil || !strings.Contains(err.Error(), "response exceeds") {
+				t.Fatalf("oversize response: %v", err)
+			}
+			if doc, err = reader.Read(t.Context()); err != nil || doc == "" {
+				t.Fatalf("exact limit after recovery: %v", err)
+			}
+		})
+	}
+}
+
+func TestTokenReuseAfterReadFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		status     int
+		body       string
+		wantLogins int32
+	}{
+		{"deleted", 200, `{"code":20004,"data":null}`, 1},
+		{"unavailable", 503, "", 1},
+		{"invalid JSON", 200, "{", 1},
+		{"nested server error", 200, `{"code":0,"data":{"resultCode":500,"errorCode":300}}`, 1},
+		{"HTTP unauthorized", 401, "", 2},
+		{"API auth failure", 200, `{"code":10001}`, 2},
+		{"nested auth failure", 200, `{"code":0,"data":{"resultCode":403,"errorCode":300}}`, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logins, reads atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == loginPath {
+					logins.Add(1)
+					io.WriteString(w, validLogin)
+					return
+				}
+				if reads.Add(1) == 1 {
+					w.WriteHeader(tc.status)
+					io.WriteString(w, tc.body)
+					return
+				}
+				io.WriteString(w, validConfig)
+			}))
+			defer server.Close()
+			reader := forServer(t, server.URL)
+			if doc, err := reader.Read(t.Context()); err == nil || doc != "" {
+				t.Fatal("expected a failed poll")
+			}
+			if doc, err := reader.Read(t.Context()); err != nil || doc == "" {
+				t.Fatalf("recovery failed: %v", err)
+			}
+			if got := logins.Load(); got != tc.wantLogins {
+				t.Fatalf("got %d logins, want %d", got, tc.wantLogins)
 			}
 		})
 	}

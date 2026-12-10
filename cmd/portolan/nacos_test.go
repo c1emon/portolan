@@ -111,6 +111,12 @@ func TestNacosAgentAttemptsAndLateReceipt(t *testing.T) {
 			doc = both + "\nsecret-fixture: rejected"
 		case 4:
 			doc = "backends: []"
+		case 7:
+			_, _ = w.Write([]byte(`{"code":20004,"code":0,"data":{"content":"backends: []\npublications: []"}}`))
+			return
+		case 8:
+			_, _ = w.Write([]byte(strings.Repeat(" ", (8<<20)+1)))
+			return
 		case 5:
 			doc = "backends: [{name: demo, addresses: [192.0.2.1]}]"
 		case 6:
@@ -201,6 +207,10 @@ func TestNacosAgentAttemptsAndLateReceipt(t *testing.T) {
 	lines.expect(t, "stage=validate", "confirmed_version=8")
 	phase.Store(4)
 	lines.expect(t, "stage=validate", "confirmed_version=8")
+	phase.Store(7)
+	lines.expect(t, "stage=read", "duplicate field", "confirmed_version=8")
+	phase.Store(8)
+	lines.expect(t, "stage=read", "response exceeds", "confirmed_version=8")
 	if requests.Load() != 2 {
 		t.Fatal("invalid round submitted a snapshot")
 	}
