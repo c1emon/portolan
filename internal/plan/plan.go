@@ -139,7 +139,17 @@ func Build(in Input) Report {
 			hold(c, e.Error(), false)
 			continue
 		}
-		currentPolicies[Association{c.Source, c.Ref}] = name
+		association := Association{c.Source, c.Ref}
+		currentPolicies[association] = name
+		pending := in.PendingBackends[association]
+		var intents []Intent
+		if pending == "" {
+			intents, e = in.Platform.Resolve(c, name)
+			if e != nil {
+				hold(c, e.Error(), false)
+				continue
+			}
+		}
 		if owner == c.Source {
 			ownerRefs[entry] = append(ownerRefs[entry], c.Reference(name))
 		}
@@ -150,17 +160,12 @@ func Build(in Input) Report {
 			competing[entry] = true
 		}
 		sources[entry] = c.Source
-		if in.Waiting[Association{c.Source, c.Ref}] {
+		if in.Waiting[association] {
 			hold(c, "source association awaiting confirmation", false)
 			continue
 		}
-		if why := in.PendingBackends[Association{c.Source, c.Ref}]; why != "" {
-			hold(c, why, true)
-			continue
-		}
-		intents, e := in.Platform.Resolve(c, name)
-		if e != nil {
-			hold(c, e.Error(), false)
+		if pending != "" {
+			hold(c, pending, true)
 			continue
 		}
 		resolved = append(resolved, resolvedClaim{entry: entry, intents: intents})

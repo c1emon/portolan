@@ -240,3 +240,21 @@ func TestRevokedBackendGrantDoesNotCompeteWithAuthorizedSource(t *testing.T) {
 		t.Fatalf("revoked reference blocked Sea: %+v", r)
 	}
 }
+
+func TestUnresolvablePolicyDoesNotBlockAnotherSource(t *testing.T) {
+	l := setup(t)
+	independent(l)
+	f := &l.cfg.Platform
+	f.Policies["bad-alias"] = plan.Policy{Mode: "auto", Targets: map[string]plan.Options{"public": {Record: &plan.Record{Mode: "cname", Target: host}}}}
+	f.Bindings[1].DefaultPolicy = "bad-alias"
+	f.Bindings[1].AllowedPolicies = []string{"bad-alias"}
+	l.configure()
+	l.accept(p.Snapshot{Source: "file", Format: p.IndependentFormat, Version: 1, Synced: true,
+		Backends: []p.Backend{{Name: "service", Object: "service", Addresses: []string{"192.0.2.2"}}},
+		Ready:    []p.Declaration{{Ref: p.Ref{Object: host, Host: host}}}})
+	l.accept(snap(1, route()))
+	r := l.run()
+	if !strings.Contains(strings.Join(r.Issues, " "), "CNAME points to itself") || len(l.targets["edge"].records[host]) != 1 {
+		t.Fatalf("invalid destination blocked Sea: %+v", r)
+	}
+}
