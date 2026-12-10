@@ -22,7 +22,7 @@ func fixture() Cluster {
 	r.Spec.Hostnames = []gw.Hostname{"a.example.com", "b.example.com", "*.example.com"}
 	r.Spec.ParentRefs = []gw.ParentReference{ref}
 	r.Status.Parents = []gw.RouteParentStatus{{ParentRef: ref, ControllerName: "example.com/controller", Conditions: []meta.Condition{{Type: "Accepted", Status: "True", ObservedGeneration: 2}}}}
-	return Cluster{[]gw.HTTPRoute{r}, map[string]*gw.Gateway{"gw/public": g}, map[string]*gw.GatewayClass{"class": {Spec: gw.GatewayClassSpec{ControllerName: "example.com/controller"}}}, map[string]*core.Namespace{"apps": ns}}
+	return Cluster{Routes: []gw.HTTPRoute{r}, Gateways: map[string]*gw.Gateway{"gw/public": g}, Classes: map[string]*gw.GatewayClass{"class": {Spec: gw.GatewayClassSpec{ControllerName: "example.com/controller"}}}, Namespaces: map[string]*core.Namespace{"apps": ns}}
 }
 func TestAssociations(t *testing.T) {
 	c := fixture()

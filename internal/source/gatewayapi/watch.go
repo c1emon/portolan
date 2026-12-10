@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	core "k8s.io/api/core/v1"
@@ -20,13 +21,26 @@ import (
 )
 
 type Reader struct {
-	Core       kubernetes.Interface
-	Gateway    client.Interface
-	Namespaces []string
-	Source     string
+	Core            kubernetes.Interface
+	Gateway         client.Interface
+	Namespaces      []string
+	GatewayBackends map[string]string
+	Source          string
 }
 
 func (r Reader) scope() ([]string, error) {
+
+	seen := make(map[string]bool)
+	for id, gateway := range r.GatewayBackends {
+		ns, name, ok := strings.Cut(gateway, "/")
+		if !p.Host(id) || !ok || len(validation.IsDNS1123Label(ns)) != 0 || len(validation.IsDNS1123Subdomain(name)) != 0 {
+			return nil, fmt.Errorf("invalid gatewayBackends backend ID or namespace/name")
+		}
+		if seen[gateway] {
+			return nil, fmt.Errorf("gateway %s maps to multiple backend IDs", gateway)
+		}
+		seen[gateway] = true
+	}
 	if r.Namespaces == nil {
 		return []string{""}, nil
 	}
@@ -53,8 +67,11 @@ func (r Reader) Watch(ctx context.Context, report func(context.Context, p.Snapsh
 		}
 	}
 	var watches []cache.SharedIndexInformer
+	if len(scope) > 0 || len(r.GatewayBackends) > 0 {
+		watches = append(watches, inf.NewGatewayInformer(r.Gateway, "", 0, nil))
+	}
 	if len(scope) > 0 {
-		watches = []cache.SharedIndexInformer{inf.NewGatewayInformer(r.Gateway, "", 0, nil), inf.NewGatewayClassInformer(r.Gateway, 0, nil), coreinf.NewNamespaceInformer(r.Core, 0, nil)}
+		watches = append(watches, inf.NewGatewayClassInformer(r.Gateway, 0, nil), coreinf.NewNamespaceInformer(r.Core, 0, nil))
 	}
 	for _, ns := range scope {
 		watches = append(watches, inf.NewHTTPRouteInformer(r.Gateway, ns, 0, nil))
@@ -91,8 +108,8 @@ func (r Reader) Watch(ctx context.Context, report func(context.Context, p.Snapsh
 	}
 }
 func (r Reader) read(ctx context.Context, scope []string) (p.Snapshot, error) {
-	c := Cluster{Gateways: map[string]*gw.Gateway{}, Classes: map[string]*gw.GatewayClass{}, Namespaces: map[string]*core.Namespace{}}
-	if len(scope) == 0 {
+	c := Cluster{GatewayBackends: r.GatewayBackends, Gateways: map[string]*gw.Gateway{}, Classes: map[string]*gw.GatewayClass{}, Namespaces: map[string]*core.Namespace{}}
+	if len(scope) == 0 && len(r.GatewayBackends) == 0 {
 		return c.Collect(r.Source), nil
 	}
 	var empty p.Snapshot
@@ -113,6 +130,9 @@ func (r Reader) read(ctx context.Context, scope []string) (p.Snapshot, error) {
 		v := &gs.Items[i]
 		c.Gateways[v.Namespace+"/"+v.Name] = v
 	}
+	if len(scope) == 0 {
+		return c.Collect(r.Source), nil
+	}
 	cs, e := g.GatewayClasses().List(ctx, opts)
 	if e != nil {
 		return empty, e
@@ -132,4 +152,7 @@ func (r Reader) read(ctx context.Context, scope []string) (p.Snapshot, error) {
 	return c.Collect(r.Source), nil
 }
 
-func (r Reader) Validate() error { _, e := r.scope(); return e }
+func (r Reader) Validate() error {
+	_, err := r.scope()
+	return err
+}
