@@ -92,6 +92,7 @@ func Build(in Input) Report {
 	var report Report
 	expected := map[string]Item{}
 	held := map[string]string{}
+	waitingGroups := map[string]string{}
 	groups := map[string]Intent{}
 	currentPolicies := map[Association]string{}
 	conflict := map[string]string{}
@@ -99,20 +100,21 @@ func Build(in Input) Report {
 	slices.SortFunc(claims, func(a, b Claim) int {
 		return slices.Compare([]string{a.Source, a.Object, a.Parent, a.Host}, []string{b.Source, b.Object, b.Parent, b.Host})
 	})
-	hold := func(c Claim, why string) {
+	hold := func(c Claim, why string, pending bool) {
 		report.Issues = append(report.Issues, fmt.Sprintf("%s %s %s: %s", c.Source, c.Object, c.Host, why))
 		for k, i := range in.Inventory {
 			for _, r := range i.Refs {
 				// Existing databases can contain references from before the
 				// transfer and inventory updates were made atomic.
-				if in.Owners[Logical(c)] == c.Source && r.Entrance(i.Host) == Logical(c) && r.Source != c.Source {
-					held[k] = why
+				transferred := in.Owners[Logical(c)] == c.Source && r.Entrance(i.Host) == Logical(c) && r.Source != c.Source
+				same := r.Source == c.Source && r.Object == c.Object && r.Parent == c.Parent && i.Host == c.Host
+				if !transferred && (!same || in.Platform.Policies[r.Policy].Retired) {
 					continue
 				}
-				if r.Source == c.Source && r.Object == c.Object && r.Parent == c.Parent && i.Host == c.Host {
-					if pol, ok := in.Platform.Policies[r.Policy]; !ok || !pol.Retired {
-						held[k] = why
-					}
+				if pending {
+					waitingGroups[Group(i.Target, i.Host)] = why
+				} else {
+					held[k] = why
 				}
 			}
 		}
@@ -134,7 +136,7 @@ func Build(in Input) Report {
 		}
 		name, e := in.Platform.Select(c)
 		if e != nil {
-			hold(c, e.Error())
+			hold(c, e.Error(), false)
 			continue
 		}
 		currentPolicies[Association{c.Source, c.Ref}] = name
@@ -149,16 +151,16 @@ func Build(in Input) Report {
 		}
 		sources[entry] = c.Source
 		if in.Waiting[Association{c.Source, c.Ref}] {
-			hold(c, "source association awaiting confirmation")
+			hold(c, "source association awaiting confirmation", false)
 			continue
 		}
 		if why := in.PendingBackends[Association{c.Source, c.Ref}]; why != "" {
-			hold(c, why)
+			hold(c, why, true)
 			continue
 		}
 		intents, e := in.Platform.Resolve(c, name)
 		if e != nil {
-			hold(c, e.Error())
+			hold(c, e.Error(), false)
 			continue
 		}
 		resolved = append(resolved, resolvedClaim{entry: entry, intents: intents})
@@ -299,6 +301,8 @@ func Build(in Input) Report {
 			s.Action, s.Reason = "wait", "missing observation"
 		case blocked[g] != "":
 			s.Action, s.Reason = "conflict", blocked[g]
+		case waitingGroups[g] != "":
+			s.Action, s.Reason = "wait", waitingGroups[g]
 		case view.Conflict != "":
 			s.Action, s.Reason = "conflict", view.Conflict
 		default:

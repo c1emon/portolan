@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 
 	"github.com/c1emon/portolan/internal/plan"
+	p "github.com/c1emon/portolan/internal/publication"
 	pub "github.com/c1emon/portolan/internal/publisher"
 )
 
@@ -102,8 +105,30 @@ func (c *Engine) configure(ctx context.Context, f plan.Platform, ad map[string]p
 			return nil, fmt.Errorf("target %s changed management binding", id)
 		}
 	}
+	if c.storageErr != nil {
+		return nil, c.storageErr
+	}
+	next, changed, err := migrateEntrances(c.state, f)
+	if err != nil {
+		return nil, err
+	}
+	next.EntranceBindings, err = trackEntrances(next, f)
+	if err != nil {
+		return nil, err
+	}
+	changed = changed || !maps.Equal(next.EntranceBindings, c.state.EntranceBindings)
+	next.Scopes, next.Bindings = maps.Clone(next.Scopes), maps.Clone(next.Bindings)
+	next.Sources = maps.Clone(next.Sources)
+	for id, source := range next.Sources {
+		if source.Snapshot.Format == p.IndependentFormat {
+			updated := accepted(f, source, source.Snapshot)
+			if !reflect.DeepEqual(source, updated) {
+				next.Sources[id] = updated
+				changed = true
+			}
+		}
+	}
 	active := make(map[string]pub.Adapter, len(scopes))
-	changed := false
 	for id, scope := range scopes {
 		if blocked[f.Targets[id].Type] {
 			continue
@@ -112,17 +137,17 @@ func (c *Engine) configure(ctx context.Context, f plan.Platform, ad map[string]p
 		if c.state.Scopes[id] != scope || c.state.Bindings[id] != bindings[id] {
 			changed = true
 		}
-		c.state.Scopes[id] = scope
-		c.state.Bindings[id] = bindings[id]
-	}
-	if c.storageErr != nil {
-		return nil, c.storageErr
+		next.Scopes[id] = scope
+		next.Bindings[id] = bindings[id]
 	}
 	if changed {
-		if err := c.save(); err != nil {
-			return nil, err
+		if c.storageErr = c.db.Save("controller", next); c.storageErr != nil {
+			return nil, c.storageErr
 		}
+		c.state = next
 	}
+	// Keep accepted entrance identities isolated from candidate binding edits.
+	f.Bindings = slices.Clone(f.Bindings)
 	c.platform, c.adapters = f, active
 	slices.Sort(offline)
 	return offline, nil

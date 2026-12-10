@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"strings"
 	"time"
 
 	core "k8s.io/api/core/v1"
@@ -29,11 +28,9 @@ type Reader struct {
 }
 
 func (r Reader) scope() ([]string, error) {
-
 	seen := make(map[string]bool)
 	for id, gateway := range r.GatewayBackends {
-		ns, name, ok := strings.Cut(gateway, "/")
-		if !p.Host(id) || !ok || len(validation.IsDNS1123Label(ns)) != 0 || len(validation.IsDNS1123Subdomain(name)) != 0 {
+		if !p.Host(id) || !p.GatewayRef(gateway) {
 			return nil, fmt.Errorf("invalid gatewayBackends backend ID or namespace/name")
 		}
 		if seen[gateway] {

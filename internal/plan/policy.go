@@ -104,6 +104,13 @@ func (f Platform) Select(c Claim) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	// Legacy claims carry their own addresses. Independent claims must pass
+	// the reference grant even while their authorized observation is pending.
+	if c.Backend != "" || len(c.Addresses) == 0 {
+		if _, err := b.SelectBackend(c.Backend); err != nil {
+			return "", err
+		}
+	}
 	name := c.Policy
 	if name == "" {
 		name = b.DefaultPolicy
@@ -205,7 +212,7 @@ func (f Platform) Validate(caps map[string][]string) error {
 		}
 	}
 	for id, owner := range f.BackendSources {
-		if !p.Host(id) || !p.Host(owner.Source) || owner.Gateway != "" && !validGateway(owner.Gateway) {
+		if !p.Host(id) || !p.Host(owner.Source) || owner.Gateway != "" && !p.GatewayRef(owner.Gateway) {
 			return fmt.Errorf("invalid backend source for %q", id)
 		}
 	}
@@ -216,7 +223,7 @@ func (f Platform) Validate(caps map[string][]string) error {
 			return fmt.Errorf("duplicate binding for %s/%s/%s", b.Source, b.Gateway, b.Listener)
 		}
 		seen[key] = true
-		if !p.Host(b.Source) || (b.Gateway == "") != (b.Listener == "") || (b.Gateway != "" && !validGateway(b.Gateway)) || (b.Entrance != "" && !p.Host(b.Entrance)) || (b.Gateway == "" && b.Entrance == "") {
+		if !p.Host(b.Source) || (b.Gateway == "") != (b.Listener == "") || (b.Gateway != "" && !p.GatewayRef(b.Gateway)) || (b.Entrance != "" && !p.Host(b.Entrance)) || (b.Gateway == "" && b.Entrance == "") {
 			return fmt.Errorf("invalid entrance binding for %s", b.Source)
 		}
 		if b.DefaultBackend != "" || b.AllowedBackends != nil || b.Gateway == "" {
@@ -240,10 +247,6 @@ func (f Platform) Validate(caps map[string][]string) error {
 		}
 	}
 	return nil
-}
-func validGateway(ref string) bool {
-	ns, name, ok := strings.Cut(ref, "/")
-	return ok && p.Host(ns) && p.Host(name)
 }
 func (f Platform) Resolve(c Claim, name string) ([]Intent, error) {
 	pol := f.Policies[name]

@@ -7,6 +7,8 @@ import (
 	"net/netip"
 	"regexp"
 	"strings"
+
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 type Ref struct{ Object, Parent, Host string }
@@ -74,6 +76,12 @@ type Snapshot struct {
 }
 
 var label = regexp.MustCompile("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+
+// GatewayRef reports whether ref names a Kubernetes Gateway by namespace/name.
+func GatewayRef(ref string) bool {
+	ns, name, ok := strings.Cut(ref, "/")
+	return ok && len(validation.IsDNS1123Label(ns)) == 0 && len(validation.IsDNS1123Subdomain(name)) == 0
+}
 
 func Host(s string) bool {
 	if len(s) > 253 || s == "" {

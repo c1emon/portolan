@@ -20,6 +20,9 @@ func TestIndependentBindingAuthorization(t *testing.T) {
 	}{
 		{"valid", func(*Platform) {}, true},
 		{"ambiguous", func(f *Platform) { f.Bindings = append(f.Bindings, binding) }, false},
+		{"invalid gateway namespace", func(f *Platform) {
+			f.BackendSources["local"] = BackendSource{Source: "sea", Gateway: "wrong.ns/public"}
+		}, false},
 		{"unknown backend", func(f *Platform) { delete(f.BackendSources, "local") }, false},
 		{"unauthorized backend default", func(f *Platform) { f.Bindings[0].DefaultBackend = "remote" }, false},
 		{"unauthorized policy default", func(f *Platform) { f.Bindings[0].AllowedPolicies = nil }, false},
