@@ -1,0 +1,20 @@
+{
+  "listen": "127.0.0.1:9080",
+  "database": "controller.db",
+  "adminCredential": "PORTOLAN_ADMIN_TOKEN",
+  "sourceCredentials": {"sea":"PORTOLAN_SEA_TOKEN"},
+  "platform": {
+    "targets": {
+      "edge": {"type":"caddy","port":443},
+      "public": {"type":"cloudflare","zone":"example.com","defaults":{"record":{"mode":"cname","target":"ingress.example.net"},"ttl":1,"proxied":true}},
+      "internal": {"type":"oxidns","zone":"example.com","view":"sea","defaults":{"record":{"mode":"address","source":"backend"},"ttl":60}}
+    },
+    "policies": {"sea-edge":{"mode":"auto","targets":{"edge":{},"public":{"proxied":false,"dependsOn":"edge"},"internal":{}}}},
+    "bindings":[{"source":"sea","gateway":"gateway/public","listener":"app-https","defaultPolicy":"sea-edge","allowedPolicies":["sea-edge"]}]
+  },
+  "connections": {
+    "edge":{"url":"http://127.0.0.1:2019","server":"edge","identity":"sea-edge-server","listen":":443","insert":0},
+    "public":{"zoneID":"0123456789abcdef0123456789abcdef","credentialRef":"CF_DNS_TOKEN"},
+    "internal":{"url":"http://127.0.0.1:9199/api/reload","resolver":"127.0.0.1:53","localResolver":"127.0.0.1:1053","identityName":"identity.sea.example.net","identity":"sea-resolver-01","probe":"generation.sea.example.net","file":"/etc/oxidns/rules/portolan.zone","manualZones":["/etc/oxidns/rules/manual.zone"]}
+  }
+}

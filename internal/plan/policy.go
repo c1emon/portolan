@@ -1,0 +1,223 @@
+package plan
+
+import (
+	"fmt"
+	"net"
+	"net/netip"
+	"slices"
+	"strconv"
+	"strings"
+
+	p "github.com/c1emon/portolan/internal/publication"
+	pub "github.com/c1emon/portolan/internal/publisher"
+)
+
+type Record struct {
+	Mode, Target, Source string
+	Addresses            []string
+}
+type Options struct {
+	Record    *Record
+	TTL       *int
+	Proxied   *bool
+	DependsOn string
+}
+type Target struct {
+	Type, Zone, View string
+	Port             int
+	Defaults         Options
+}
+type Policy struct {
+	Mode    string
+	Retired bool
+	Targets map[string]Options
+}
+type Binding struct {
+	Source, Gateway, Listener, DefaultPolicy string
+	AllowedPolicies                          []string
+}
+type Platform struct {
+	Targets  map[string]Target
+	Policies map[string]Policy
+	Bindings []Binding
+}
+type Claim struct {
+	Source string
+	p.Declaration
+}
+type Reference struct{ Source, Object, Parent, Policy, Gateway, Listener string }
+
+func (c Claim) Reference(policy string) Reference {
+	return Reference{Source: c.Source, Object: c.Object, Parent: c.Parent, Policy: policy, Gateway: c.Gateway, Listener: c.Listener}
+}
+
+type Intent struct {
+	Target, Host, Type, Mode, DependsOn, Zone, View string
+	Values                                          []pub.Value
+	Refs                                            []Reference
+}
+
+func Merge(base, over Options) Options {
+	if over.Record != nil {
+		base.Record = over.Record
+	}
+	if over.TTL != nil {
+		base.TTL = over.TTL
+	}
+	if over.Proxied != nil {
+		base.Proxied = over.Proxied
+	}
+	if over.DependsOn != "" {
+		base.DependsOn = over.DependsOn
+	}
+	return base
+}
+func (f Platform) Select(c Claim) (string, error) {
+	var matches []Binding
+	for _, b := range f.Bindings {
+		if c.Source == b.Source && c.Gateway == b.Gateway && c.Listener == b.Listener {
+			matches = append(matches, b)
+		}
+	}
+	if len(matches) != 1 {
+		return "", fmt.Errorf("expected one source/listener binding, found %d", len(matches))
+	}
+	b := matches[0]
+	name := c.Policy
+	if name == "" {
+		name = b.DefaultPolicy
+	} else if !slices.Contains(b.AllowedPolicies, name) {
+		return "", fmt.Errorf("policy not authorized")
+	}
+	if _, ok := f.Policies[name]; !ok {
+		return "", fmt.Errorf("unavailable policy")
+	}
+	return name, nil
+}
+func values(t Target, o Options, backends []string) ([]pub.Value, error) {
+	if t.Type == "caddy" {
+		if t.Port < 1 || t.Port > 65535 || o.Record != nil || o.TTL != nil || o.Proxied != nil {
+			return nil, fmt.Errorf("invalid SNI settings")
+		}
+		var d []string
+		for _, ip := range backends {
+			d = append(d, net.JoinHostPort(ip, strconv.Itoa(t.Port)))
+		}
+		slices.Sort(d)
+		return []pub.Value{{Type: "SNI", Data: strings.Join(slices.Compact(d), ",")}}, nil
+	}
+	r := o.Record
+	if r == nil {
+		return nil, fmt.Errorf("missing DNS mode")
+	}
+	ttl := 60
+	if t.Type == "cloudflare" {
+		ttl = 1
+	}
+	if o.TTL != nil {
+		ttl = *o.TTL
+	}
+	proxy := o.Proxied != nil && *o.Proxied
+	if ttl < 1 || t.Type == "cloudflare" && (ttl != 1 && (ttl < 60 || ttl > 86400) || proxy && ttl != 1) || t.Type != "cloudflare" && o.Proxied != nil {
+		return nil, fmt.Errorf("invalid TTL or proxy setting")
+	}
+	if r.Mode == "cname" && p.Host(r.Target) && r.Source == "" && len(r.Addresses) == 0 {
+		if _, e := netip.ParseAddr(r.Target); e == nil {
+			return nil, fmt.Errorf("CNAME requires a hostname")
+		}
+		return []pub.Value{{Type: "CNAME", Data: r.Target, TTL: ttl, Proxied: proxy}}, nil
+	}
+	if r.Mode != "address" || r.Target != "" {
+		return nil, fmt.Errorf("invalid DNS record mode")
+	}
+	ips := r.Addresses
+	if r.Source == "backend" && len(ips) == 0 {
+		ips = backends
+	} else if r.Source != "platform" || len(ips) == 0 {
+		return nil, fmt.Errorf("invalid address source")
+	}
+	var out []pub.Value
+	for _, v := range ips {
+		ip, e := netip.ParseAddr(v)
+		if e != nil || ip.Zone() != "" {
+			return nil, fmt.Errorf("invalid address")
+		}
+		typ := "AAAA"
+		if ip.Is4() {
+			typ = "A"
+		}
+		out = append(out, pub.Value{Type: typ, Data: ip.String(), TTL: ttl, Proxied: proxy})
+	}
+	slices.SortFunc(out, func(a, b pub.Value) int { return strings.Compare(a.Data, b.Data) })
+	return slices.Compact(out), nil
+}
+func (f Platform) Validate(caps map[string][]string) error {
+	for id, t := range f.Targets {
+		if !p.Host(id) || len(caps[id]) == 0 || t.Type != "caddy" && !p.Host(t.Zone) {
+			return fmt.Errorf("invalid target %s", id)
+		}
+	}
+	for name, pol := range f.Policies {
+		if !p.Host(name) || pol.Mode != "auto" && pol.Mode != "manual" {
+			return fmt.Errorf("invalid policy %s", name)
+		}
+		for id, over := range pol.Targets {
+			t, ok := f.Targets[id]
+			if !ok {
+				return fmt.Errorf("unknown target %s", id)
+			}
+			o := Merge(t.Defaults, over)
+			vs, e := values(t, o, []string{"192.0.2.1", "2001:db8::1"})
+			if e != nil {
+				return fmt.Errorf("%s/%s: %w", name, id, e)
+			}
+			for _, v := range vs {
+				if !slices.Contains(caps[id], v.Type) {
+					return fmt.Errorf("%s/%s does not support %s", name, id, v.Type)
+				}
+			}
+			if dep := o.DependsOn; dep != "" {
+				if _, ok := pol.Targets[dep]; !ok || f.Targets[dep].Type != "caddy" || t.Type == "caddy" {
+					return fmt.Errorf("invalid entrance dependency")
+				}
+			}
+		}
+	}
+	for _, b := range f.Bindings {
+		for _, name := range append(slices.Clone(b.AllowedPolicies), b.DefaultPolicy) {
+			if _, ok := f.Policies[name]; !ok {
+				return fmt.Errorf("binding references unavailable policy")
+			}
+		}
+	}
+	return nil
+}
+func (f Platform) Resolve(c Claim, name string) ([]Intent, error) {
+	pol := f.Policies[name]
+	if pol.Retired {
+		return nil, nil
+	}
+	var out []Intent
+	for id, over := range pol.Targets {
+		t := f.Targets[id]
+		if t.Type != "caddy" && c.Host != t.Zone && !strings.HasSuffix(c.Host, "."+t.Zone) {
+			return nil, fmt.Errorf("name outside target zone")
+		}
+		o := Merge(t.Defaults, over)
+		vs, e := values(t, o, c.Addresses)
+		if e != nil {
+			return nil, e
+		}
+		groups := map[string][]pub.Value{}
+		for _, v := range vs {
+			if v.Type == "CNAME" && v.Data == c.Host {
+				return nil, fmt.Errorf("CNAME points to itself")
+			}
+			groups[v.Type] = append(groups[v.Type], v)
+		}
+		for typ, set := range groups {
+			out = append(out, Intent{Target: id, Host: c.Host, Type: typ, Mode: pol.Mode, DependsOn: o.DependsOn, Zone: t.Zone, View: t.View, Values: set, Refs: []Reference{c.Reference(name)}})
+		}
+	}
+	return out, nil
+}

@@ -1,0 +1,366 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"reflect"
+	"syscall"
+	"time"
+
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/tools/clientcmd"
+	gw "sigs.k8s.io/gateway-api/pkg/client/clientset/versioned"
+
+	"github.com/c1emon/portolan/internal/agent"
+	"github.com/c1emon/portolan/internal/config"
+	"github.com/c1emon/portolan/internal/controller"
+	"github.com/c1emon/portolan/internal/publication"
+	"github.com/c1emon/portolan/internal/source/gatewayapi"
+	"github.com/c1emon/portolan/internal/store"
+)
+
+func main() {
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	if e := run(ctx, os.Args[1:]); e != nil && !errors.Is(e, context.Canceled) {
+		log.Print(e)
+		os.Exit(1)
+	}
+}
+func run(ctx context.Context, args []string) error {
+	if len(args) < 1 {
+		return fmt.Errorf("usage: portolan agent|controller CONFIG, plan, apply|adopt CONFIRMATION, transfer ENTRY FROM TO")
+	}
+	switch args[0] {
+	case "agent", "controller":
+		if len(args) != 2 {
+			return fmt.Errorf("expected config path")
+		}
+		if args[0] == "agent" {
+			return runAgent(ctx, args[1])
+		}
+		return serve(ctx, args[1])
+	case "plan", "apply", "adopt", "transfer":
+		return client(ctx, args)
+	}
+	return fmt.Errorf("unknown command")
+}
+func runAgent(ctx context.Context, path string) error {
+	var current config.Agent
+	if e := config.Read(path, &current); e != nil {
+		return e
+	}
+	db, e := store.Open(current.Database)
+	if e != nil {
+		return e
+	}
+	defer db.Close()
+	prepare := func(c config.Agent) (agentSource, error) {
+		if !config.SafeURL(c.Controller) || c.Source == "" {
+			return agentSource{}, fmt.Errorf("invalid agent connection")
+		}
+		token, e := config.Secret(c.CredentialRef)
+		if e != nil {
+			return agentSource{}, e
+		}
+		rules := clientcmd.NewDefaultClientConfigLoadingRules()
+		rules.ExplicitPath = c.Kubeconfig
+		k, e := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(rules, &clientcmd.ConfigOverrides{}).ClientConfig()
+		if e != nil {
+			return agentSource{}, e
+		}
+		core, e := kubernetes.NewForConfig(k)
+		if e != nil {
+			return agentSource{}, e
+		}
+		g, e := gw.NewForConfig(k)
+		if e != nil {
+			return agentSource{}, e
+		}
+		reader := gatewayapi.Reader{Core: core, Gateway: g, Source: c.Source, Namespaces: c.Namespaces}
+		rep := agent.Reporter{DB: db, HTTP: config.HTTP(), Token: token, URL: c.Controller}
+		if e := reader.Validate(); e != nil {
+			return agentSource{}, e
+		}
+		return agentSource{watch: reader.Watch, report: rep.Report}, nil
+	}
+	ticker := time.NewTicker(3 * time.Second)
+	defer ticker.Stop()
+	return superviseAgent(ctx, current, func() (config.Agent, error) {
+		var cfg config.Agent
+		err := config.Read(path, &cfg)
+		return cfg, err
+	}, ticker.C, prepare)
+}
+
+type snapshotReporter = func(context.Context, publication.Snapshot) error
+type agentSource struct {
+	watch  func(context.Context, func(context.Context, publication.Snapshot) error, func(error)) error
+	report snapshotReporter
+}
+type watchingAgent struct {
+	config config.Agent
+	report snapshotReporter
+	stop   func()
+}
+
+// Keep the active scope reporting until a candidate produces a complete snapshot.
+// Only this supervisor reports snapshots, so the two watchers never race source versions.
+func superviseAgent(ctx context.Context, initial config.Agent, readConfig func() (config.Agent, error), ticks <-chan time.Time, prepare func(config.Agent) (agentSource, error)) error {
+	type event struct {
+		sender   *watchingAgent
+		snapshot publication.Snapshot
+		err      error
+	}
+	events := make(chan event)
+	start := func(cfg config.Agent) (*watchingAgent, error) {
+		source, err := prepare(cfg)
+		if err != nil {
+			return nil, err
+		}
+		sub, cancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		w := &watchingAgent{config: cfg, report: source.report, stop: func() { cancel(); <-done }}
+		go func() {
+			defer close(done)
+			send := func(value event) error {
+				select {
+				case events <- value:
+					return nil
+				case <-sub.Done():
+					return sub.Err()
+				}
+			}
+			err := source.watch(sub, func(_ context.Context, s publication.Snapshot) error { return send(event{sender: w, snapshot: s}) }, func(err error) { log.Printf("agent: %v", err) })
+			if err != nil && sub.Err() == nil {
+				_ = send(event{sender: w, err: err})
+			}
+		}()
+		return w, nil
+	}
+	active, err := start(initial)
+	if err != nil {
+		return err
+	}
+	var candidate *watchingAgent
+	defer func() {
+		active.stop()
+		if candidate != nil {
+			candidate.stop()
+		}
+	}()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticks:
+			next, err := readConfig()
+			if err != nil {
+				log.Print(err)
+			}
+			if candidate != nil && (err != nil || !reflect.DeepEqual(next, candidate.config)) {
+				candidate.stop()
+				candidate = nil
+			}
+			if err != nil || candidate != nil || reflect.DeepEqual(next, active.config) {
+				continue
+			}
+			if next.Database != active.config.Database || next.Source != active.config.Source {
+				log.Print("source and database changes require restart")
+				continue
+			}
+			candidate, err = start(next)
+			if err != nil {
+				log.Print(err)
+			}
+		case message := <-events:
+			if message.err != nil {
+				if message.sender == active {
+					return message.err
+				}
+				log.Print(message.err)
+				candidate.stop()
+				candidate = nil
+				continue
+			}
+			if message.sender == candidate {
+				// Configuration can be replaced while initial cache synchronization is pending.
+				next, err := readConfig()
+				if err != nil || !reflect.DeepEqual(next, candidate.config) {
+					candidate.stop()
+					candidate = nil
+					continue
+				}
+				if err := candidate.report(ctx, message.snapshot); err != nil {
+					log.Printf("agent candidate: %v", err)
+					if errors.Is(err, agent.ErrUnauthorized) {
+						continue
+					}
+					// The Controller may already have accepted the candidate's
+					// durable version. Only that scope may publish its successor.
+				}
+				active.stop()
+				active = candidate
+				candidate = nil
+				continue
+			}
+			if err := active.report(ctx, message.snapshot); err != nil {
+				log.Printf("agent: %v", err)
+			}
+		}
+	}
+}
+
+func serve(ctx context.Context, path string) error {
+	var cfg config.Controller
+	if e := config.Read(path, &cfg); e != nil {
+		return e
+	}
+	host, _, e := net.SplitHostPort(cfg.Listen)
+	if e != nil || (!config.Loopback(host) && (cfg.Cert == "" || cfg.Key == "")) {
+		return fmt.Errorf("remote controller listener requires TLS")
+	}
+	db, e := store.Open(cfg.Database)
+	if e != nil {
+		return e
+	}
+	defer db.Close()
+	eng, e := controller.Open(db)
+	if e != nil {
+		return e
+	}
+	api := &controller.API{Engine: eng, Wake: make(chan struct{}, 1)}
+	configure := func(c config.Controller, startup bool) ([]string, error) {
+		tokens, err := c.Tokens()
+		if err != nil {
+			return nil, err
+		}
+		ad, err := c.Adapters()
+		if err != nil {
+			return nil, err
+		}
+		var offline []string
+		if startup {
+			offline, err = eng.StartTargets(ctx, c.Platform, ad)
+		} else {
+			err = eng.Configure(ctx, c.Platform, ad)
+		}
+		if err != nil {
+			return nil, err
+		}
+		api.SetTokens(tokens)
+		return offline, nil
+	}
+	offline, e := configure(cfg, true)
+	if e != nil {
+		return e
+	}
+	if len(offline) > 0 {
+		log.Printf("awaiting target identity: %v", offline)
+	}
+	const interval = 5 * time.Second
+	retryAt := time.Now().Add(interval)
+	srv := http.Server{Addr: cfg.Listen, Handler: api, ReadHeaderTimeout: 5 * time.Second}
+	done := make(chan error, 1)
+	cert, key := cfg.Cert, cfg.Key
+	go func() {
+		if cert != "" {
+			done <- srv.ListenAndServeTLS(cert, key)
+		} else {
+			done <- srv.ListenAndServe()
+		}
+	}()
+	defer srv.Close()
+	sub, stop := context.WithCancel(ctx)
+	defer stop()
+	reload := func() {
+		var next config.Controller
+		if e = config.Read(path, &next); e != nil {
+			log.Print(e)
+		} else if !reflect.DeepEqual(cfg, next) {
+			if next.Database != cfg.Database || next.Listen != cfg.Listen || next.Cert != cfg.Cert || next.Key != cfg.Key {
+				log.Print("listener and database changes require restart")
+			} else if remaining, err := configure(next, cfg.SameTargetScopes(next)); err != nil {
+				log.Print(err)
+			} else {
+				offline = remaining
+				retryAt = time.Now().Add(interval)
+				cfg = next
+			}
+		}
+		if len(offline) > 0 && !time.Now().Before(retryAt) {
+			remaining, err := configure(cfg, true)
+			if err != nil {
+				log.Print(err)
+			} else {
+				offline = remaining
+			}
+			retryAt = time.Now().Add(interval)
+		}
+
+	}
+	reconcile := make(chan error, 1)
+	go func() { reconcile <- api.Reconcile(sub, interval, reload) }()
+	select {
+	case err := <-reconcile:
+		return err
+	case err := <-done:
+		stop()
+		<-reconcile
+		return err
+	}
+}
+func client(ctx context.Context, args []string) error {
+	base := os.Getenv("PORTOLAN_URL")
+	if !config.SafeURL(base) {
+		return fmt.Errorf("set PORTOLAN_URL to the controller URL")
+	}
+	token, e := config.Secret("PORTOLAN_ADMIN_TOKEN")
+	if e != nil {
+		return e
+	}
+	method := "POST"
+	q := controller.Request{}
+	switch args[0] {
+	case "plan":
+		if len(args) != 1 {
+			return fmt.Errorf("plan takes no arguments")
+		}
+		method = "GET"
+	case "apply", "adopt":
+		if len(args) != 2 {
+			return fmt.Errorf("expected step confirmation")
+		}
+		q.Confirmation = args[1]
+	case "transfer":
+		if len(args) != 4 {
+			return fmt.Errorf("expected entry, old and new source")
+		}
+		q.Entry, q.From, q.To = args[1], args[2], args[3]
+	}
+	body, _ := json.Marshal(q)
+	r, e := http.NewRequestWithContext(ctx, method, base+"/"+args[0], bytes.NewReader(body))
+	if e != nil {
+		return e
+	}
+	r.Header.Set("Authorization", "Bearer "+token)
+	res, e := config.HTTP().Do(r)
+	if e != nil {
+		return e
+	}
+	defer res.Body.Close()
+	_, e = io.Copy(os.Stdout, res.Body)
+	if res.StatusCode/100 != 2 {
+		return fmt.Errorf("controller HTTP %d", res.StatusCode)
+	}
+	return e
+}
