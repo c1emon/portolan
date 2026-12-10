@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"io"
@@ -82,7 +83,7 @@ func (r *Reader) Read(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("Nacos read: API code %d", *response.Code)
 	}
 	var data struct {
-		Content    *string
+		Content    json.RawMessage
 		Success    *bool
 		ResultCode *int
 		ErrorCode  *int
@@ -103,10 +104,18 @@ func (r *Reader) Read(ctx context.Context) (string, error) {
 	if data.Success != nil && !*data.Success {
 		return "", errors.New("Nacos read: configuration query unsuccessful")
 	}
-	if data.Content == nil {
+	if len(data.Content) == 0 || bytes.Equal(data.Content, []byte("null")) {
 		return "", errors.New("Nacos read: missing configuration content")
 	}
-	return *data.Content, nil
+	if data.Content[0] != '"' {
+		return "", errors.New("Nacos read: expected configuration object with string content")
+	}
+	// Preserve the distinction between a real replacement character and a malformed escape.
+	content, err := jsontext.AppendUnquote(nil, data.Content)
+	if err != nil {
+		return "", errors.New("Nacos read: invalid Unicode escape in configuration content")
+	}
+	return string(content), nil
 }
 
 func (r *Reader) login(ctx context.Context) error {

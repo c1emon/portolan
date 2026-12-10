@@ -309,3 +309,33 @@ func TestTokenReuseAfterReadFailures(t *testing.T) {
 		})
 	}
 }
+
+func TestContentUnicodeEscapes(t *testing.T) {
+	for _, tc := range []struct{ name, encoded, want string }{
+		{"high surrogate", `\uD800`, ""},
+		{"low surrogate", `\uDFFF`, ""},
+		{"wrong pair", `\uD800\u0041`, ""},
+		{"valid pair", `\uD83D\uDE00`, "😀"},
+		{"literal backslash", `\\uD800`, `\uD800`},
+		{"replacement character", `\ufffd`, "�"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.URL.Path == loginPath {
+					io.WriteString(w, validLogin)
+					return
+				}
+				io.WriteString(w, `{"code":0,"data":{"content":"`+tc.encoded+`"}}`)
+			}))
+			defer server.Close()
+			got, err := forServer(t, server.URL).Read(t.Context())
+			if tc.want == "" {
+				if err == nil || !strings.Contains(err.Error(), "invalid Unicode escape") || got != "" {
+					t.Fatalf("unexpected content or error: %q, %v", got, err)
+				}
+			} else if err != nil || got != tc.want {
+				t.Fatalf("got %q, %v; want %q", got, err, tc.want)
+			}
+		})
+	}
+}
