@@ -101,7 +101,7 @@ func TestAgentKeepsReportingUntilReplacementSyncs(t *testing.T) {
 					}
 				}
 			},
-			report: reporter.Report,
+			report: reporter.ReportVersion,
 		}, nil
 	}
 	go func() { done <- superviseAgent(ctx, initial, read, ticks, prepare) }()

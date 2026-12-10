@@ -36,7 +36,12 @@ type Controller struct {
 	AdminCredential             string
 	Listen, Database, Cert, Key string
 }
+type Nacos struct {
+	URL, NamespaceID, GroupName, DataID, UsernameRef, PasswordRef string
+}
+
 type Agent struct {
+	Nacos                                                   *Nacos `json:",omitempty"`
 	Source, Controller, CredentialRef, Database, Kubeconfig string
 	Provider, Path                                          string
 	PollSeconds                                             *int
@@ -44,7 +49,7 @@ type Agent struct {
 	Namespaces                                              []string
 }
 
-// PollInterval returns the interval used by the single-file provider.
+// PollInterval returns the interval used by the polling providers.
 func (a Agent) PollInterval() (time.Duration, error) {
 	if a.PollSeconds == nil {
 		return 10 * time.Second, nil
