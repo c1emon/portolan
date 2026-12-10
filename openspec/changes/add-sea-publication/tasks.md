@@ -2,7 +2,7 @@
 
 ## 1. 来源和契约
 
-- [ ] 1.1 建立 Go module、声明与快照模型；用包含就绪和待确认对象的样例验证序列化往返。
+- [ ] 1.1 按设计建立根 Go module、`cmd/portolan` 命令入口和 `internal/publication` 声明与快照模型；验证 `go build ./cmd/portolan` 和包含就绪、待确认对象的序列化往返测试。
 - [ ] 1.2 实现 HTTPRoute/Gateway 只读监听及采集配置，附带注解和 namespace 示例；验证跨 namespace、多域名、VIP 变化及缩小范围，并覆盖旧 generation、错误控制器、未指定 sectionName 时唯一或多个有效监听器；验证显式空名单、Namespace 标签变更、两个父关联中仅一个撤销。
 - [ ] 1.3 实现认证上报、持久版本与幂等接收；验证 Agent 重启、重复、过期、同版本异内容及来源身份不符。
 
