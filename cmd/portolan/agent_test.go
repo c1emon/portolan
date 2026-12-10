@@ -49,6 +49,15 @@ func TestAgentKeepsReportingUntilReplacementSyncs(t *testing.T) {
 		case "forbidden replacement":
 			w.WriteHeader(http.StatusForbidden)
 			return
+		case "downgraded replacement":
+			http.Error(w, "snapshot format downgrade", http.StatusConflict)
+			return
+		case "malformed replacement":
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		case "oversized replacement":
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			return
 		case "new-scope-synced":
 			if !lost.Swap(true) {
 				// The server received this version, but no receipt reaches the reporter.
@@ -130,7 +139,7 @@ func TestAgentKeepsReportingUntilReplacementSyncs(t *testing.T) {
 	ticks <- time.Now()
 	waitStart(expanded)
 	report(original, "new-vip-during-candidate-sync")
-	for _, message := range []string{"unauthorized replacement", "forbidden replacement"} {
+	for _, message := range []string{"unauthorized replacement", "forbidden replacement", "downgraded replacement", "malformed replacement", "oversized replacement"} {
 		report(expanded, message)
 		report(original, "original after "+message)
 	}

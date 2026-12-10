@@ -49,18 +49,24 @@ type Association struct {
 	p.Ref
 }
 type Input struct {
-	Platform  Platform
-	Claims    []Claim
-	Inventory map[string]Item
-	Owners    map[string]string
-	Views     map[string]pub.View
-	Errors    map[string]string
-	Waiting   map[Association]bool
+	Platform        Platform
+	Claims          []Claim
+	Inventory       map[string]Item
+	Owners          map[string]string
+	Views           map[string]pub.View
+	Errors          map[string]string
+	Waiting         map[Association]bool
+	PendingBackends map[Association]string
 }
 
 func entranceKey(gateway, listener, host string) string { return gateway + "/" + listener + "/" + host }
-func Logical(c Claim) string                            { return entranceKey(c.Gateway, c.Listener, c.Host) }
-func (r Reference) Entrance(host string) string         { return entranceKey(r.Gateway, r.Listener, host) }
+func Logical(c Claim) string                            { return c.Reference("").Entrance(c.Host) }
+func (r Reference) Entrance(host string) string {
+	if r.EntranceID != "" {
+		return r.EntranceID + "/" + host
+	}
+	return entranceKey(r.Gateway, r.Listener, host)
+}
 
 func disagreement(a, b Intent) string {
 	var fields []string
@@ -86,6 +92,7 @@ func Build(in Input) Report {
 	var report Report
 	expected := map[string]Item{}
 	held := map[string]string{}
+	waitingGroups := map[string]string{}
 	groups := map[string]Intent{}
 	currentPolicies := map[Association]string{}
 	conflict := map[string]string{}
@@ -93,20 +100,21 @@ func Build(in Input) Report {
 	slices.SortFunc(claims, func(a, b Claim) int {
 		return slices.Compare([]string{a.Source, a.Object, a.Parent, a.Host}, []string{b.Source, b.Object, b.Parent, b.Host})
 	})
-	hold := func(c Claim, why string) {
+	hold := func(c Claim, why string, pending bool) {
 		report.Issues = append(report.Issues, fmt.Sprintf("%s %s %s: %s", c.Source, c.Object, c.Host, why))
 		for k, i := range in.Inventory {
 			for _, r := range i.Refs {
 				// Existing databases can contain references from before the
 				// transfer and inventory updates were made atomic.
-				if in.Owners[Logical(c)] == c.Source && r.Gateway == c.Gateway && r.Listener == c.Listener && i.Host == c.Host && r.Source != c.Source {
-					held[k] = why
+				transferred := in.Owners[Logical(c)] == c.Source && r.Entrance(i.Host) == Logical(c) && r.Source != c.Source
+				same := r.Source == c.Source && r.Object == c.Object && r.Parent == c.Parent && i.Host == c.Host
+				if !transferred && (!same || in.Platform.Policies[r.Policy].Retired) {
 					continue
 				}
-				if r.Source == c.Source && r.Object == c.Object && r.Parent == c.Parent && i.Host == c.Host {
-					if pol, ok := in.Platform.Policies[r.Policy]; !ok || !pol.Retired {
-						held[k] = why
-					}
+				if pending {
+					waitingGroups[Group(i.Target, i.Host)] = why
+				} else {
+					held[k] = why
 				}
 			}
 		}
@@ -128,27 +136,36 @@ func Build(in Input) Report {
 		}
 		name, e := in.Platform.Select(c)
 		if e != nil {
-			hold(c, e.Error())
+			hold(c, e.Error(), false)
 			continue
 		}
-		currentPolicies[Association{c.Source, c.Ref}] = name
-		intents, e := in.Platform.Resolve(c, name)
-		if e != nil {
-			hold(c, e.Error())
-			continue
+		association := Association{c.Source, c.Ref}
+		currentPolicies[association] = name
+		pending := in.PendingBackends[association]
+		var intents []Intent
+		if pending == "" {
+			intents, e = in.Platform.Resolve(c, name)
+			if e != nil {
+				hold(c, e.Error(), false)
+				continue
+			}
 		}
 		if owner == c.Source {
 			ownerRefs[entry] = append(ownerRefs[entry], c.Reference(name))
 		}
-		if len(intents) == 0 {
+		if in.Platform.Policies[name].Retired || len(in.Platform.Policies[name].Targets) == 0 {
 			continue
 		}
 		if previous, ok := sources[entry]; ok && previous != c.Source {
 			competing[entry] = true
 		}
 		sources[entry] = c.Source
-		if in.Waiting[Association{c.Source, c.Ref}] {
-			hold(c, "source association awaiting confirmation")
+		if in.Waiting[association] {
+			hold(c, "source association awaiting confirmation", false)
+			continue
+		}
+		if pending != "" {
+			hold(c, pending, true)
 			continue
 		}
 		resolved = append(resolved, resolvedClaim{entry: entry, intents: intents})
@@ -289,6 +306,8 @@ func Build(in Input) Report {
 			s.Action, s.Reason = "wait", "missing observation"
 		case blocked[g] != "":
 			s.Action, s.Reason = "conflict", blocked[g]
+		case waitingGroups[g] != "":
+			s.Action, s.Reason = "wait", waitingGroups[g]
 		case view.Conflict != "":
 			s.Action, s.Reason = "conflict", view.Conflict
 		default:

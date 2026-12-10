@@ -18,14 +18,17 @@ import (
 type Source struct {
 	Snapshot p.Snapshot
 	Active   []p.Declaration
+	Backends map[string]p.Backend
+	Issues   []string
 }
 type State struct {
-	Sources        map[string]Source
-	Inventory      map[string]plan.Item
-	Owners, Scopes map[string]string
-	PreviousOwners map[string]string
-	Bindings       map[string]string
-	Migrations     map[string][]plan.Item
+	Sources          map[string]Source
+	Inventory        map[string]plan.Item
+	Owners, Scopes   map[string]string
+	PreviousOwners   map[string]string
+	Bindings         map[string]string
+	EntranceBindings map[string]string
+	Migrations       map[string][]plan.Item
 }
 type Engine struct {
 	mu         sync.Mutex
@@ -58,6 +61,11 @@ func (c *Engine) Accept(identity string, s p.Snapshot) error {
 	if e := s.Validate(); e != nil {
 		return e
 	}
+	// Backends is omitted in persisted JSON when empty. Give explicit empty
+	// lists the same replay identity on both sides of a restart.
+	if len(s.Backends) == 0 {
+		s.Backends = nil
+	}
 	old := c.state.Sources[identity]
 	if s.Version <= old.Snapshot.Version {
 		if reflect.DeepEqual(s, old.Snapshot) {
@@ -65,13 +73,10 @@ func (c *Engine) Accept(identity string, s p.Snapshot) error {
 		}
 		return fmt.Errorf("stale or conflicting snapshot")
 	}
-	active := slices.Clone(s.Ready)
-	for _, d := range old.Active {
-		if waiting(s, d) && !slices.ContainsFunc(active, func(v p.Declaration) bool { return v.Ref == d.Ref }) {
-			active = append(active, d)
-		}
+	if old.Snapshot.Format == p.IndependentFormat && s.Format != p.IndependentFormat {
+		return fmt.Errorf("snapshot format downgrade")
 	}
-	c.state.Sources[identity] = Source{s, active}
+	c.state.Sources[identity] = accepted(c.platform, old, s)
 	if e := c.save(); e != nil {
 		c.state.Sources[identity] = old
 		return e
@@ -87,12 +92,15 @@ func (c *Engine) calculate(ctx context.Context) plan.Report {
 	if c.storageErr != nil {
 		return plan.Report{Issues: []string{"persistent state unavailable"}}
 	}
-	in := plan.Input{Platform: c.platform, Inventory: c.state.Inventory, Owners: c.state.Owners, Views: map[string]pub.View{}, Errors: map[string]string{}, Waiting: map[plan.Association]bool{}}
+	in := plan.Input{Platform: c.platform, Inventory: c.state.Inventory, Owners: c.state.Owners, Views: map[string]pub.View{}, Errors: map[string]string{}, Waiting: map[plan.Association]bool{}, PendingBackends: map[plan.Association]string{}}
 	names := map[string][2]string{}
 	add := func(t, h string) { names[plan.Group(t, h)] = [2]string{t, h} }
 	for src, v := range c.state.Sources {
 		for _, d := range v.Active {
-			cl := plan.Claim{Source: src, Declaration: d}
+			cl, err := c.resolvedClaim(src, d)
+			if err != nil {
+				in.PendingBackends[plan.Association{Source: src, Ref: d.Ref}] = err.Error()
+			}
 			in.Claims = append(in.Claims, cl)
 			if waiting(v.Snapshot, d) {
 				in.Waiting[plan.Association{Source: src, Ref: d.Ref}] = true
@@ -128,6 +136,12 @@ func (c *Engine) calculate(ctx context.Context) plan.Report {
 	}
 	report := plan.Build(in)
 	for source, state := range c.state.Sources {
+		report.Issues = append(report.Issues, state.Issues...)
+		for _, backend := range state.Backends {
+			if backend.Reason != "" && backendAuthorized(c.platform, source, backend) {
+				report.Issues = append(report.Issues, fmt.Sprintf("%s backend %s: %s", source, backend.Name, backend.Reason))
+			}
+		}
 		for _, w := range state.Snapshot.Waiting {
 			report.Issues = append(report.Issues, fmt.Sprintf("%s %s %s %s: %s", source, w.Object, w.Parent, w.Host, w.Reason))
 		}
@@ -188,7 +202,7 @@ func (c *Engine) Transfer(ctx context.Context, entry, from, to string) error {
 	}
 	// Transfer cleanup authority for previously selected targets too. The
 	// destination can withdraw before its first reconcile or after restart.
-	for key, item := range c.state.Inventory {
+	replaceRefs := func(item plan.Item) plan.Item {
 		var keep []plan.Reference
 		for _, ref := range item.Refs {
 			if ref.Entrance(item.Host) != entry {
@@ -197,7 +211,15 @@ func (c *Engine) Transfer(ctx context.Context, entry, from, to string) error {
 		}
 		if len(keep) != len(item.Refs) {
 			item.Refs = append(keep, replacement...)
-			c.state.Inventory[key] = item
+		}
+		return item
+	}
+	for key, item := range c.state.Inventory {
+		c.state.Inventory[key] = replaceRefs(item)
+	}
+	for _, items := range c.state.Migrations {
+		for i, item := range items {
+			items[i] = replaceRefs(item)
 		}
 	}
 	c.state.PreviousOwners[entry] = from
@@ -209,12 +231,20 @@ func (c *Engine) transferReferences(entry, source string, requireReady bool) ([]
 	state := c.state.Sources[source]
 	var refs []plan.Reference
 	for _, d := range state.Active {
-		claim := plan.Claim{Source: source, Declaration: d}
+		claim, resolveErr := c.resolvedClaim(source, d)
 		if plan.Logical(claim) != entry {
 			continue
 		}
-		if requireReady && waiting(state.Snapshot, d) {
-			return nil, fmt.Errorf("destination source association awaiting confirmation")
+		if resolveErr != nil {
+			return nil, resolveErr
+		}
+		if requireReady {
+			if waiting(state.Snapshot, d) {
+				return nil, fmt.Errorf("destination source association awaiting confirmation")
+			}
+			if !slices.ContainsFunc(state.Snapshot.Ready, func(v p.Declaration) bool { return reflect.DeepEqual(v, d) }) {
+				return nil, fmt.Errorf("destination declaration rejected in latest snapshot")
+			}
 		}
 		policy, err := c.platform.Select(claim)
 		if err != nil {

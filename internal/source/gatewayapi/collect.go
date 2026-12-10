@@ -3,6 +3,7 @@ package gatewayapi
 
 import (
 	"fmt"
+	"maps"
 	"net/netip"
 	"slices"
 	"strings"
@@ -58,14 +59,47 @@ func allowed(l gw.Listener, g *gw.Gateway, r *gw.HTTPRoute, ns *core.Namespace, 
 }
 
 type Cluster struct {
-	Routes     []gw.HTTPRoute
-	Gateways   map[string]*gw.Gateway
-	Classes    map[string]*gw.GatewayClass
-	Namespaces map[string]*core.Namespace
+	Routes          []gw.HTTPRoute
+	Gateways        map[string]*gw.Gateway
+	Classes         map[string]*gw.GatewayClass
+	Namespaces      map[string]*core.Namespace
+	GatewayBackends map[string]string
+}
+
+func gatewayAddresses(g *gw.Gateway) ([]string, string) {
+	if g == nil || g.DeletionTimestamp != nil {
+		return nil, "gateway unavailable"
+	}
+	var ips []string
+	for _, a := range g.Status.Addresses {
+		if value(a.Type, "IPAddress") != "IPAddress" {
+			continue
+		}
+		ip, err := netip.ParseAddr(a.Value)
+		if err != nil || ip.Zone() != "" {
+			return nil, "invalid Gateway IP address"
+		}
+		ips = append(ips, ip.Unmap().String())
+	}
+	if len(ips) == 0 {
+		return nil, "gateway has no IP address"
+	}
+	slices.Sort(ips)
+	return slices.Compact(ips), ""
 }
 
 func (c Cluster) Collect(source string) p.Snapshot {
 	s := p.Snapshot{Source: source, Synced: true}
+	byGateway := make(map[string]string, len(c.GatewayBackends))
+	if c.GatewayBackends != nil {
+		s.Format = p.IndependentFormat
+		for _, id := range slices.Sorted(maps.Keys(c.GatewayBackends)) {
+			gateway := c.GatewayBackends[id]
+			byGateway[gateway] = id
+			ips, reason := gatewayAddresses(c.Gateways[gateway])
+			s.Backends = append(s.Backends, p.Backend{Name: id, Object: gateway, Gateway: gateway, Addresses: ips, Reason: reason})
+		}
+	}
 	for _, r := range c.Routes {
 		if r.Annotations[Publish] != "true" {
 			continue
@@ -112,15 +146,10 @@ func (c Cluster) Collect(source string) p.Snapshot {
 				continue
 			}
 			var ips []string
-			for _, a := range g.Status.Addresses {
-				if value(a.Type, "IPAddress") == "IPAddress" {
-					if ip, e := netip.ParseAddr(a.Value); e == nil {
-						ips = append(ips, ip.String())
-					}
-				}
+			var addressReason string
+			if c.GatewayBackends == nil {
+				ips, addressReason = gatewayAddresses(g)
 			}
-			slices.Sort(ips)
-			ips = slices.Compact(ips)
 			for _, h := range r.Spec.Hostnames {
 				host := string(h)
 				if !p.Host(host) {
@@ -139,11 +168,19 @@ func (c Cluster) Collect(source string) p.Snapshot {
 				if len(matches) == 0 {
 					continue
 				}
-				if len(matches) != 1 || accepted.Status != "True" || len(ips) == 0 {
-					wait(candidate, "listener or address unconfirmed")
+				if len(matches) != 1 || accepted.Status != "True" {
+					wait(candidate, "listener unconfirmed")
 					continue
 				}
-				s.Ready = append(s.Ready, p.Declaration{Ref: candidate, Gateway: key, Listener: string(matches[0].Name), Policy: r.Annotations[Policy], Addresses: ips})
+				if c.GatewayBackends != nil && byGateway[key] == "" {
+					wait(candidate, "gateway has no configured backend ID")
+					continue
+				}
+				if addressReason != "" {
+					wait(candidate, addressReason)
+					continue
+				}
+				s.Ready = append(s.Ready, p.Declaration{Ref: candidate, Backend: byGateway[key], Gateway: key, Listener: string(matches[0].Name), Policy: r.Annotations[Policy], Addresses: ips})
 			}
 		}
 	}

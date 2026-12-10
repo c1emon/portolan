@@ -24,6 +24,7 @@ import (
 	"github.com/c1emon/portolan/internal/config"
 	"github.com/c1emon/portolan/internal/controller"
 	"github.com/c1emon/portolan/internal/publication"
+	filesource "github.com/c1emon/portolan/internal/source/file"
 	"github.com/c1emon/portolan/internal/source/gatewayapi"
 	"github.com/c1emon/portolan/internal/store"
 )
@@ -64,42 +65,62 @@ func runAgent(ctx context.Context, path string) error {
 		return e
 	}
 	defer db.Close()
-	prepare := func(c config.Agent) (agentSource, error) {
-		if !config.SafeURL(c.Controller) || c.Source == "" {
-			return agentSource{}, fmt.Errorf("invalid agent connection")
-		}
-		token, e := config.Secret(c.CredentialRef)
-		if e != nil {
-			return agentSource{}, e
-		}
-		rules := clientcmd.NewDefaultClientConfigLoadingRules()
-		rules.ExplicitPath = c.Kubeconfig
-		k, e := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(rules, &clientcmd.ConfigOverrides{}).ClientConfig()
-		if e != nil {
-			return agentSource{}, e
-		}
-		core, e := kubernetes.NewForConfig(k)
-		if e != nil {
-			return agentSource{}, e
-		}
-		g, e := gw.NewForConfig(k)
-		if e != nil {
-			return agentSource{}, e
-		}
-		reader := gatewayapi.Reader{Core: core, Gateway: g, Source: c.Source, Namespaces: c.Namespaces}
-		rep := agent.Reporter{DB: db, HTTP: config.HTTP(), Token: token, URL: c.Controller}
-		if e := reader.Validate(); e != nil {
-			return agentSource{}, e
-		}
-		return agentSource{watch: reader.Watch, report: rep.Report}, nil
-	}
 	ticker := time.NewTicker(3 * time.Second)
 	defer ticker.Stop()
 	return superviseAgent(ctx, current, func() (config.Agent, error) {
 		var cfg config.Agent
 		err := config.Read(path, &cfg)
 		return cfg, err
-	}, ticker.C, prepare)
+	}, ticker.C, func(c config.Agent) (agentSource, error) { return prepareAgent(c, db) })
+}
+
+func prepareAgent(c config.Agent, db store.DB) (agentSource, error) {
+	if !config.SafeURL(c.Controller) || !publication.Host(c.Source) {
+		return agentSource{}, fmt.Errorf("invalid agent connection")
+	}
+	token, e := config.Secret(c.CredentialRef)
+	if e != nil {
+		return agentSource{}, e
+	}
+	rep := agent.Reporter{DB: db, HTTP: config.HTTP(), Token: token, URL: c.Controller}
+	switch c.Provider {
+	case "file":
+		if c.Path == "" || c.Namespaces != nil || c.GatewayBackends != nil || c.Kubeconfig != "" {
+			return agentSource{}, fmt.Errorf("file provider requires a path and file-specific settings")
+		}
+		interval, err := c.PollInterval()
+		if err != nil {
+			return agentSource{}, err
+		}
+		reader := filesource.Reader{Source: c.Source, Path: c.Path, Interval: interval}
+		return agentSource{watch: reader.Watch, report: rep.Report}, nil
+	case "", "gateway-api":
+		if c.Path != "" || c.PollSeconds != nil {
+			return agentSource{}, fmt.Errorf("path and pollSeconds require the file provider")
+		}
+	default:
+		return agentSource{}, fmt.Errorf("unknown agent provider")
+	}
+	rules := clientcmd.NewDefaultClientConfigLoadingRules()
+	rules.ExplicitPath = c.Kubeconfig
+	k, e := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(rules, &clientcmd.ConfigOverrides{}).ClientConfig()
+	if e != nil {
+		return agentSource{}, e
+	}
+	core, e := kubernetes.NewForConfig(k)
+	if e != nil {
+		return agentSource{}, e
+	}
+	g, e := gw.NewForConfig(k)
+	if e != nil {
+		return agentSource{}, e
+	}
+	reader := gatewayapi.Reader{Core: core, Gateway: g, Source: c.Source, Namespaces: c.Namespaces, GatewayBackends: c.GatewayBackends}
+
+	if e := reader.Validate(); e != nil {
+		return agentSource{}, e
+	}
+	return agentSource{watch: reader.Watch, report: rep.Report}, nil
 }
 
 type snapshotReporter = func(context.Context, publication.Snapshot) error
@@ -196,13 +217,16 @@ func superviseAgent(ctx context.Context, initial config.Agent, readConfig func()
 				// Configuration can be replaced while initial cache synchronization is pending.
 				next, err := readConfig()
 				if err != nil || !reflect.DeepEqual(next, candidate.config) {
+					if err != nil {
+						log.Printf("agent candidate configuration: %v", err)
+					}
 					candidate.stop()
 					candidate = nil
 					continue
 				}
 				if err := candidate.report(ctx, message.snapshot); err != nil {
 					log.Printf("agent candidate: %v", err)
-					if errors.Is(err, agent.ErrUnauthorized) {
+					if errors.Is(err, agent.ErrNotAccepted) {
 						continue
 					}
 					// The Controller may already have accepted the candidate's

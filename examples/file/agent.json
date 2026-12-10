@@ -1,0 +1,9 @@
+{
+  "source": "infra-file",
+  "provider": "file",
+  "path": "examples/file/services.yaml",
+  "pollSeconds": 10,
+  "controller": "http://127.0.0.1:9080",
+  "credentialRef": "PORTOLAN_FILE_TOKEN",
+  "database": "file-agent.db"
+}

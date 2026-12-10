@@ -1,0 +1,8 @@
+backends:
+  - name: docker-traefik
+    addresses: [192.0.2.25]
+    port: 8443
+publications:
+  - hostname: wiki.example.com
+  - hostname: blog.example.com
+    backend: sea-gateway

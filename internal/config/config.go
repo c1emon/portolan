@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -37,7 +38,22 @@ type Controller struct {
 }
 type Agent struct {
 	Source, Controller, CredentialRef, Database, Kubeconfig string
+	Provider, Path                                          string
+	PollSeconds                                             *int
+	GatewayBackends                                         map[string]string
 	Namespaces                                              []string
+}
+
+// PollInterval returns the interval used by the single-file provider.
+func (a Agent) PollInterval() (time.Duration, error) {
+	if a.PollSeconds == nil {
+		return 10 * time.Second, nil
+	}
+	seconds := int64(*a.PollSeconds)
+	if seconds <= 0 || seconds > math.MaxInt64/int64(time.Second) {
+		return 0, errors.New("pollSeconds must be a positive representable interval")
+	}
+	return time.Duration(seconds) * time.Second, nil
 }
 
 // SameTargetScopes permits policy and credential-binding updates during an
@@ -68,7 +84,44 @@ func Read(path string, out any) error {
 	if d.Decode(new(any)) != io.EOF {
 		return fmt.Errorf("trailing configuration")
 	}
-	return nil
+	// The standard decoder accepts duplicate keys and matches struct fields
+	// without regard to case. Check for shadowed configuration before use.
+	return uniqueKeys(json.NewDecoder(bytes.NewReader(b)))
+}
+
+func uniqueKeys(d *json.Decoder) error {
+	t, err := d.Token()
+	if err != nil {
+		return err
+	}
+	switch t {
+	case json.Delim('{'):
+		seen := map[string]bool{}
+		for d.More() {
+			key, err := d.Token()
+			if err != nil {
+				return err
+			}
+			name := strings.ToLower(key.(string))
+			if seen[name] {
+				return fmt.Errorf("duplicate configuration field at byte %d", d.InputOffset())
+			}
+			seen[name] = true
+			if err := uniqueKeys(d); err != nil {
+				return err
+			}
+		}
+	case json.Delim('['):
+		for d.More() {
+			if err := uniqueKeys(d); err != nil {
+				return err
+			}
+		}
+	default:
+		return nil
+	}
+	_, err = d.Token()
+	return err
 }
 func Secret(ref string) (string, error) {
 	s := os.Getenv(ref)
@@ -149,6 +202,11 @@ func (c Controller) Tokens() (map[string]string, error) {
 		return nil, e
 	}
 	out[admin] = "@admin"
+	for _, backend := range c.Platform.BackendSources {
+		if _, ok := c.SourceCredentials[backend.Source]; !ok {
+			return nil, errors.New("backend address source has no configured credential")
+		}
+	}
 	for src, ref := range c.SourceCredentials {
 		if !p.Host(src) || strings.HasPrefix(src, "@") {
 			return nil, fmt.Errorf("invalid source identity")
