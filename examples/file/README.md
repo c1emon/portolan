@@ -52,3 +52,15 @@ openspec validate --all --strict
 ```
 
 示例测试使用实际配置加载器读取上述 JSON 和 YAML。组合测试在临时 bbolt 数据库、本地认证 HTTP、Kubernetes fake client 和内存发布目标上验证显式移交、最后一条路由退出、VIP 暂缺与恢复。重启测试覆盖回执丢失后的同版本重传，以及拒绝歧义迁移后原状态仍可读取。真实集群、设备和 DNS 服务的部署条件见 [Sea 示例](../sea/README.md)。
+
+## 内网故障恢复实测
+
+在 Linux VM 与 Kubernetes Gateway 上，用真实 Caddy、OxiDNS 和独立 bbolt 状态库验证了以下操作。先将一个 Sea 已发布的域名显式移交给 File，保留原 HTTPRoute，使 Sea 在恢复后仍会重报同名声明。
+
+| 故障 | 观测结果 |
+| --- | --- |
+| 将来源文件移出采集路径，再原样移回 | 三个轮询周期均报告文件缺失。原 DNS 和双栈 HTTPS 服务保持可用；文件恢复后上报版本及内容与原先相同。 |
+| 测试代理收到 Controller 接受 File 快照的 HTTP 204，随即断开 Agent 连接 | 下一次上报沿用同一版本，内容逐字节相同，Controller 再次返回 204。 |
+| OxiDNS 加载地址更新后，测试代理截住 reload 回执 | 从 DNS 直接读到新地址后向 Controller 发送 SIGKILL。使用原数据库重启，SNI 和 A 各保留一个原受管 ID，Sea 重报后归属仍为 File，双栈 HTTPS 请求返回预期回显。 |
+
+对应的自动化回归可用 `go test ./tests/integration -run '^TestFileTransferRecoversCommittedDNSUpdate$' -count=1` 单独重跑。该回归用内存 DNS 目标复现写入已生效、回执尚未持久化的中断时序。
