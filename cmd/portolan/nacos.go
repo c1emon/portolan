@@ -127,6 +127,9 @@ func (n *nacosSource) watch(ctx context.Context, d *pollDiagnostics, send func(p
 				d.observedValid()
 				s.Source, s.Path = n.source, n.coordinate
 				if err := send(s, a); err != nil {
+					if errors.Is(context.Cause(ctx), errSourceReplaced) {
+						d.finish(a, "report", "superseded", errSourceReplaced.Error(), 0, false)
+					}
 					return err
 				}
 			}

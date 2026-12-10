@@ -23,10 +23,10 @@ func TestAgentKeepsReportingUntilReplacementSyncs(t *testing.T) {
 	type scope struct {
 		names   []string
 		changes chan publication.Snapshot
-		stopped chan struct{}
+		stopped chan error
 	}
-	original := &scope{[]string{"apps"}, make(chan publication.Snapshot, 1), make(chan struct{})}
-	expanded := &scope{[]string{"apps", "other"}, make(chan publication.Snapshot, 1), make(chan struct{})}
+	original := &scope{[]string{"apps"}, make(chan publication.Snapshot, 1), make(chan error, 1)}
+	expanded := &scope{[]string{"apps", "other"}, make(chan publication.Snapshot, 1), make(chan error, 1)}
 	initial := config.Agent{Source: "sea", Namespaces: original.names}
 	var mu sync.Mutex
 	cfg := initial
@@ -88,7 +88,7 @@ func TestAgentKeepsReportingUntilReplacementSyncs(t *testing.T) {
 		}
 		return agentSource{
 			watch: func(ctx context.Context, report func(context.Context, publication.Snapshot) error, _ func(error)) error {
-				defer close(w.stopped)
+				defer func() { w.stopped <- context.Cause(ctx) }()
 				started <- w
 				for {
 					select {
@@ -145,7 +145,10 @@ func TestAgentKeepsReportingUntilReplacementSyncs(t *testing.T) {
 	}
 	unknown := report(expanded, "new-scope-synced")
 	select {
-	case <-original.stopped:
+	case cause := <-original.stopped:
+		if cause != errSourceReplaced {
+			t.Fatalf("replacement cancellation cause: %v", cause)
+		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("old reporter still active after lost candidate receipt")
 	}

@@ -339,3 +339,67 @@ func TestNacosRedirectStopsBeforeReport(t *testing.T) {
 		})
 	}
 }
+
+func TestNacosPendingDeliveryCancellation(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/login") {
+			_, _ = w.Write([]byte(`{"accessToken":"fixture","tokenTtl":100}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"code":0,"data":{"content":"backends: []\npublications: []"}}`))
+	}))
+	defer server.Close()
+	for _, tc := range []struct {
+		name  string
+		cause error
+	}{
+		{"reload", errSourceReplaced},
+		{"shutdown", context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := exampleNacos(t)
+			cfg.Nacos.URL = server.URL
+			db, err := store.Open(cfg.Database)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			src, err := prepareAgent(cfg, db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			d := &pollDiagnostics{confirmed: 7}
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			pending := make(chan struct{})
+			done := make(chan error, 1)
+			go func() {
+				done <- src.nacos.watch(ctx, d, func(p.Snapshot, pollAttempt) error {
+					close(pending)
+					<-ctx.Done()
+					return ctx.Err()
+				})
+			}()
+			select {
+			case <-pending:
+			case <-time.After(3 * time.Second):
+				t.Fatal("validated snapshot did not reach delivery")
+			}
+			cancel(tc.cause)
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				t.Fatalf("watch exited with %v", err)
+			}
+			if !d.valid || d.confirmed != 7 {
+				t.Fatal("delivery cancellation changed document or receipt state")
+			}
+			if tc.cause == errSourceReplaced {
+				o := d.latest
+				if o.round != 1 || o.coordinate != src.nacos.coordinate || o.stage != "report" || o.result != "superseded" || o.reason != tc.cause.Error() || o.version != 0 {
+					t.Fatalf("unexpected superseded outcome: %+v", o)
+				}
+			} else if d.latest.round != 0 {
+				t.Fatal("shutdown recorded as a replacement")
+			}
+		})
+	}
+}

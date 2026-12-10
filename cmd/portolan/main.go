@@ -134,10 +134,13 @@ type agentSource struct {
 	watch  func(context.Context, func(context.Context, publication.Snapshot) error, func(error)) error
 	report snapshotReporter
 }
+
+var errSourceReplaced = errors.New("source configuration replaced")
+
 type watchingAgent struct {
 	config config.Agent
 	source agentSource
-	stop   func()
+	stop   func(error)
 }
 
 // Keep the active scope reporting until a candidate produces a complete snapshot.
@@ -156,12 +159,12 @@ func superviseAgent(ctx context.Context, initial config.Agent, readConfig func()
 		if err != nil {
 			return nil, err
 		}
-		sub, cancel := context.WithCancel(ctx)
+		sub, cancel := context.WithCancelCause(ctx)
 		done := make(chan struct{})
 		if source.nacos != nil {
 			diagnostics.restore(source.nacos.state)
 		}
-		w := &watchingAgent{config: cfg, source: source, stop: func() { cancel(); <-done }}
+		w := &watchingAgent{config: cfg, source: source, stop: func(cause error) { cancel(cause); <-done }}
 		go func() {
 			defer close(done)
 			send := func(value event) error {
@@ -192,9 +195,9 @@ func superviseAgent(ctx context.Context, initial config.Agent, readConfig func()
 	}
 	var candidate *watchingAgent
 	defer func() {
-		active.stop()
+		active.stop(nil)
 		if candidate != nil {
-			candidate.stop()
+			candidate.stop(nil)
 		}
 	}()
 	for {
@@ -207,7 +210,7 @@ func superviseAgent(ctx context.Context, initial config.Agent, readConfig func()
 				log.Print(err)
 			}
 			if candidate != nil && (err != nil || !reflect.DeepEqual(next, candidate.config)) {
-				candidate.stop()
+				candidate.stop(errSourceReplaced)
 				candidate = nil
 			}
 			if err != nil || candidate != nil || reflect.DeepEqual(next, active.config) {
@@ -227,7 +230,7 @@ func superviseAgent(ctx context.Context, initial config.Agent, readConfig func()
 					return message.err
 				}
 				log.Print(message.err)
-				candidate.stop()
+				candidate.stop(nil)
 				candidate = nil
 				continue
 			}
@@ -254,7 +257,7 @@ func superviseAgent(ctx context.Context, initial config.Agent, readConfig func()
 					if err != nil {
 						log.Printf("agent candidate configuration: %v", err)
 					}
-					candidate.stop()
+					candidate.stop(errSourceReplaced)
 					candidate = nil
 					continue
 				}
@@ -268,7 +271,7 @@ func superviseAgent(ctx context.Context, initial config.Agent, readConfig func()
 					// The Controller may already have accepted the candidate's
 					// durable version. Only that scope may publish its successor.
 				}
-				active.stop()
+				active.stop(errSourceReplaced)
 				active = candidate
 				candidate = nil
 				continue
