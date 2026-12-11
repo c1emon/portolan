@@ -82,6 +82,8 @@ export PORTOLAN_URL=http://127.0.0.1:9080
 
 ### Container image
 
+To run the Gateway API Agent in Kubernetes and connect it to an existing HTTPS Controller, use the [Kustomize example](examples/kustomize/gateway-agent/README.md).
+
 On pushes to `main` or a `v*` tag, GitHub Actions runs `go test ./...`. After the tests pass, it builds and publishes the image for Linux amd64 and arm64 as `ghcr.io/c1emon/portolan:main` or with the matching Git tag, respectively.
 
 Pass the role and config path as container arguments, for example `controller /config/controller.json` or `agent /config/agent.json`. Mount the configuration at `/config` and a separate writable volume at `/data` for each instance. Relative paths resolve under `/data`. The process runs as UID and GID 65532.
