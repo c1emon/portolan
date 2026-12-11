@@ -49,7 +49,7 @@ func TestStrictDocument(t *testing.T) {
 func TestCanonicalAndIndependentCollections(t *testing.T) {
 	read := func(doc string) p.Snapshot {
 		t.Helper()
-		s, err := decode(strings.NewReader(doc))
+		s, err := Decode(strings.NewReader(doc))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -140,5 +140,29 @@ func TestReadPermissions(t *testing.T) {
 	}
 	if _, err := r.Read(); !os.IsPermission(err) {
 		t.Fatalf("want permission diagnostic, got %v", err)
+	}
+}
+
+func TestMemoryAndFileDocuments(t *testing.T) {
+	for _, doc := range []string{
+		"backends: [{name: home, addresses: ['::ffff:192.0.2.1', '192.0.2.1']}]\npublications: [{hostname: app.example}]",
+		"backends: [{name: home, addresses: [192.0.2.1]}]\npublications: [{hostname: '*.invalid'}]",
+	} {
+		r := Reader{Source: "from-file", Path: filepath.Join(t.TempDir(), "services.yaml")}
+		if err := os.WriteFile(r.Path, []byte(doc), 0600); err != nil {
+			t.Fatal(err)
+		}
+		disk, diskErr := r.Read()
+		mem, memErr := Decode(strings.NewReader(doc))
+		if memErr != nil {
+			if diskErr == nil || diskErr.Error() != r.Path+": "+memErr.Error() || !strings.Contains(memErr.Error(), "publications[0] at line 2") {
+				t.Fatalf("different error locations: disk=%v memory=%v", diskErr, memErr)
+			}
+			continue
+		}
+		mem.Source, mem.Path = r.Source, r.Path
+		if diskErr != nil || !reflect.DeepEqual(mem, disk) {
+			t.Fatalf("different snapshots: %v", diskErr)
+		}
 	}
 }

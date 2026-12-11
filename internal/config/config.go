@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/c1emon/portolan/internal/plan"
 	p "github.com/c1emon/portolan/internal/publication"
@@ -36,7 +37,12 @@ type Controller struct {
 	AdminCredential             string
 	Listen, Database, Cert, Key string
 }
+type Nacos struct {
+	URL, NamespaceID, GroupName, DataID, UsernameRef, PasswordRef string
+}
+
 type Agent struct {
+	Nacos                                                   *Nacos `json:",omitempty"`
 	Source, Controller, CredentialRef, Database, Kubeconfig string
 	Provider, Path                                          string
 	PollSeconds                                             *int
@@ -44,7 +50,7 @@ type Agent struct {
 	Namespaces                                              []string
 }
 
-// PollInterval returns the interval used by the single-file provider.
+// PollInterval returns the interval used by the polling providers.
 func (a Agent) PollInterval() (time.Duration, error) {
 	if a.PollSeconds == nil {
 		return 10 * time.Second, nil
@@ -86,7 +92,14 @@ func Read(path string, out any) error {
 	}
 	// The standard decoder accepts duplicate keys and matches struct fields
 	// without regard to case. Check for shadowed configuration before use.
-	return uniqueKeys(json.NewDecoder(bytes.NewReader(b)))
+	return CheckUniqueJSONKeys(b)
+}
+
+// CheckUniqueJSONKeys rejects shadowed fields in an already decoded JSON document.
+func CheckUniqueJSONKeys(b []byte) error {
+	d := json.NewDecoder(bytes.NewReader(b))
+	d.UseNumber()
+	return uniqueKeys(d)
 }
 
 func uniqueKeys(d *json.Decoder) error {
@@ -102,7 +115,8 @@ func uniqueKeys(d *json.Decoder) error {
 			if err != nil {
 				return err
 			}
-			name := strings.ToLower(key.(string))
+			// Match the case folding used by encoding/json, including long S and Kelvin sign.
+			name := strings.Map(foldKeyRune, key.(string))
 			if seen[name] {
 				return fmt.Errorf("duplicate configuration field at byte %d", d.InputOffset())
 			}
@@ -123,6 +137,18 @@ func uniqueKeys(d *json.Decoder) error {
 	_, err = d.Token()
 	return err
 }
+
+// Choose the smallest rune in the SimpleFold cycle, as encoding/json does.
+func foldKeyRune(r rune) rune {
+	for {
+		next := unicode.SimpleFold(r)
+		if next <= r {
+			return next
+		}
+		r = next
+	}
+}
+
 func Secret(ref string) (string, error) {
 	s := os.Getenv(ref)
 	if ref == "" || s == "" {

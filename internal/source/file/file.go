@@ -40,7 +40,7 @@ func (r Reader) Read() (p.Snapshot, error) {
 	if err != nil {
 		return p.Snapshot{}, fmt.Errorf("%s: read: %w", r.Path, err)
 	}
-	s, err := decode(bytes.NewReader(contents))
+	s, err := Decode(bytes.NewReader(contents))
 	if err != nil {
 		return p.Snapshot{}, fmt.Errorf("%s: %w", r.Path, err)
 	}
@@ -164,7 +164,8 @@ func syntaxError(err error) error {
 	return errors.New("invalid YAML syntax")
 }
 
-func decode(r io.Reader) (p.Snapshot, error) {
+// Decode validates and normalizes a complete document without assigning source identity.
+func Decode(r io.Reader) (p.Snapshot, error) {
 	var doc yaml.Node
 	dec := yaml.NewDecoder(r)
 	if err := dec.Decode(&doc); err != nil {

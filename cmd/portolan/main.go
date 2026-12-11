@@ -83,7 +83,12 @@ func prepareAgent(c config.Agent, db store.DB) (agentSource, error) {
 		return agentSource{}, e
 	}
 	rep := agent.Reporter{DB: db, HTTP: config.HTTP(), Token: token, URL: c.Controller}
+	if c.Provider != "nacos" && c.Nacos != nil {
+		return agentSource{}, errors.New("nacos settings require the nacos provider")
+	}
 	switch c.Provider {
+	case "nacos":
+		return prepareNacos(c, rep)
 	case "file":
 		if c.Path == "" || c.Namespaces != nil || c.GatewayBackends != nil || c.Kubeconfig != "" {
 			return agentSource{}, fmt.Errorf("file provider requires a path and file-specific settings")
@@ -93,7 +98,7 @@ func prepareAgent(c config.Agent, db store.DB) (agentSource, error) {
 			return agentSource{}, err
 		}
 		reader := filesource.Reader{Source: c.Source, Path: c.Path, Interval: interval}
-		return agentSource{watch: reader.Watch, report: rep.Report}, nil
+		return agentSource{watch: reader.Watch, report: rep.ReportVersion}, nil
 	case "", "gateway-api":
 		if c.Path != "" || c.PollSeconds != nil {
 			return agentSource{}, fmt.Errorf("path and pollSeconds require the file provider")
@@ -120,18 +125,22 @@ func prepareAgent(c config.Agent, db store.DB) (agentSource, error) {
 	if e := reader.Validate(); e != nil {
 		return agentSource{}, e
 	}
-	return agentSource{watch: reader.Watch, report: rep.Report}, nil
+	return agentSource{watch: reader.Watch, report: rep.ReportVersion}, nil
 }
 
-type snapshotReporter = func(context.Context, publication.Snapshot) error
+type snapshotReporter = func(context.Context, publication.Snapshot) (uint64, error)
 type agentSource struct {
+	nacos  *nacosSource
 	watch  func(context.Context, func(context.Context, publication.Snapshot) error, func(error)) error
 	report snapshotReporter
 }
+
+var errSourceReplaced = errors.New("source configuration replaced")
+
 type watchingAgent struct {
 	config config.Agent
-	report snapshotReporter
-	stop   func()
+	source agentSource
+	stop   func(error)
 }
 
 // Keep the active scope reporting until a candidate produces a complete snapshot.
@@ -140,17 +149,22 @@ func superviseAgent(ctx context.Context, initial config.Agent, readConfig func()
 	type event struct {
 		sender   *watchingAgent
 		snapshot publication.Snapshot
+		attempt  pollAttempt
 		err      error
 	}
 	events := make(chan event)
+	diagnostics := &pollDiagnostics{}
 	start := func(cfg config.Agent) (*watchingAgent, error) {
 		source, err := prepare(cfg)
 		if err != nil {
 			return nil, err
 		}
-		sub, cancel := context.WithCancel(ctx)
+		sub, cancel := context.WithCancelCause(ctx)
 		done := make(chan struct{})
-		w := &watchingAgent{config: cfg, report: source.report, stop: func() { cancel(); <-done }}
+		if source.nacos != nil {
+			diagnostics.restore(source.nacos.state)
+		}
+		w := &watchingAgent{config: cfg, source: source, stop: func(cause error) { cancel(cause); <-done }}
 		go func() {
 			defer close(done)
 			send := func(value event) error {
@@ -161,7 +175,14 @@ func superviseAgent(ctx context.Context, initial config.Agent, readConfig func()
 					return sub.Err()
 				}
 			}
-			err := source.watch(sub, func(_ context.Context, s publication.Snapshot) error { return send(event{sender: w, snapshot: s}) }, func(err error) { log.Printf("agent: %v", err) })
+			var err error
+			if source.nacos != nil {
+				err = source.nacos.watch(sub, diagnostics, func(s publication.Snapshot, a pollAttempt) error {
+					return send(event{sender: w, snapshot: s, attempt: a})
+				})
+			} else {
+				err = source.watch(sub, func(_ context.Context, s publication.Snapshot) error { return send(event{sender: w, snapshot: s}) }, func(err error) { log.Printf("agent: %v", err) })
+			}
 			if err != nil && sub.Err() == nil {
 				_ = send(event{sender: w, err: err})
 			}
@@ -174,9 +195,9 @@ func superviseAgent(ctx context.Context, initial config.Agent, readConfig func()
 	}
 	var candidate *watchingAgent
 	defer func() {
-		active.stop()
+		active.stop(nil)
 		if candidate != nil {
-			candidate.stop()
+			candidate.stop(nil)
 		}
 	}()
 	for {
@@ -189,7 +210,7 @@ func superviseAgent(ctx context.Context, initial config.Agent, readConfig func()
 				log.Print(err)
 			}
 			if candidate != nil && (err != nil || !reflect.DeepEqual(next, candidate.config)) {
-				candidate.stop()
+				candidate.stop(errSourceReplaced)
 				candidate = nil
 			}
 			if err != nil || candidate != nil || reflect.DeepEqual(next, active.config) {
@@ -209,35 +230,53 @@ func superviseAgent(ctx context.Context, initial config.Agent, readConfig func()
 					return message.err
 				}
 				log.Print(message.err)
-				candidate.stop()
+				candidate.stop(nil)
 				candidate = nil
 				continue
+			}
+			report := func() error {
+				version, err := message.sender.source.report(ctx, message.snapshot)
+				if message.attempt.round != 0 {
+					diagnostics.report(message.attempt, version, err)
+				} else {
+					state := agent.ReportState{Attempted: version}
+					if err == nil || errors.Is(err, agent.ErrConfirmationPersistence) {
+						state.Confirmed = version
+					}
+					diagnostics.restore(state)
+				}
+				return err
 			}
 			if message.sender == candidate {
 				// Configuration can be replaced while initial cache synchronization is pending.
 				next, err := readConfig()
 				if err != nil || !reflect.DeepEqual(next, candidate.config) {
+					if message.sender.source.nacos != nil {
+						diagnostics.finish(message.attempt, "report", "superseded", "candidate configuration replaced", 0, false)
+					}
 					if err != nil {
 						log.Printf("agent candidate configuration: %v", err)
 					}
-					candidate.stop()
+					candidate.stop(errSourceReplaced)
 					candidate = nil
 					continue
 				}
-				if err := candidate.report(ctx, message.snapshot); err != nil {
-					log.Printf("agent candidate: %v", err)
+				if err := report(); err != nil {
+					if message.attempt.round == 0 {
+						log.Printf("agent candidate: %v", err)
+					}
 					if errors.Is(err, agent.ErrNotAccepted) {
 						continue
 					}
 					// The Controller may already have accepted the candidate's
 					// durable version. Only that scope may publish its successor.
 				}
-				active.stop()
+				active.stop(errSourceReplaced)
 				active = candidate
 				candidate = nil
 				continue
 			}
-			if err := active.report(ctx, message.snapshot); err != nil {
+			if err := report(); err != nil && message.attempt.round == 0 {
 				log.Printf("agent: %v", err)
 			}
 		}

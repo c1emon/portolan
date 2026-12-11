@@ -1,0 +1,16 @@
+{
+  "source": "infra-nacos",
+  "provider": "nacos",
+  "nacos": {
+    "url": "https://nacos.example.net/nacos",
+    "namespaceId": "public",
+    "groupName": "PORTOLAN",
+    "dataId": "services.yaml",
+    "usernameRef": "NACOS_READ_USER",
+    "passwordRef": "NACOS_READ_PASSWORD"
+  },
+  "pollSeconds": 10,
+  "controller": "http://127.0.0.1:9080",
+  "credentialRef": "PORTOLAN_NACOS_SOURCE_TOKEN",
+  "database": "nacos-agent.db"
+}
