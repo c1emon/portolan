@@ -1,15 +1,87 @@
-# portolan
+# Portolan
 
-Portolan 是一个面向多环境的声明式服务发布控制器。项目目标、核心模型、首期范围建议及验收场景见[初步需求](docs/requirements.md)。
+Publish a service hostname to a Caddy TLS ingress, Cloudflare public DNS, and an OxiDNS internal view from a Kubernetes HTTPRoute, a local YAML file, or a Nacos configuration item.
 
-## Sea 域名发布
+## Why use it?
 
-`go build ./cmd/portolan` 构建 Agent、Controller 和管理客户端共用的二进制。Agent 以只读身份采集 Gateway API，Controller 对 Caddy、Cloudflare 和 OxiDNS 计算差异、验证归属并执行获准步骤。配置、命令、预期计划和本地验收范围见 [Sea 示例](examples/sea/README.md)。
+When a Gateway gets a new virtual IP (VIP), Caddy can keep forwarding to the old address and internal DNS can keep returning it. Portolan watches the Gateway and updates the targets that depend on its address. Operators choose which sources can use each ingress, backend, and publication policy. Application owners can then publish a hostname through the source they already manage.
 
-## File 来源
+For example, in the Sea configuration, the owner of `blog.example.com` opts in by adding `portolan.clemon.icu/publish: "true"` to an HTTPRoute attached to the configured Gateway listener. Portolan uses the route's hostname and the Gateway's current addresses to plan the changes. [Example HTTPRoute](examples/sea/route.yaml)
 
-File Agent 从一个 YAML 文件采集后端和域名声明。File 和 Sea 可分别负责域名归属与 Gateway 地址，Controller 按入口和来源授权调和。配置、清空语义和升级步骤见 [File 与 Sea 示例](examples/file/README.md)。
+## How it works
 
-## Nacos 来源
+Each Agent reports a complete snapshot of its source. The source that declares a hostname can differ from the one that supplies its backend address. For example, a file can declare a hostname that points to a Gateway discovered in Kubernetes.
 
-Nacos Agent 从一个配置项读取 File 格式的完整 YAML，支持启动读取、周期重试和确认版本追踪。配置、授权、归属移交及日志判读见 [Nacos 来源示例](examples/nacos/README.md)。
+```mermaid
+flowchart TD
+    k["HTTPRoutes and Gateways"] --> a["Gateway API Agent"]
+    f["Local YAML file"] --> b["File Agent"]
+    n["Nacos configuration item"] --> c["Nacos Agent"]
+    a --> ctl["Controller checks source permissions and ownership"]
+    b --> ctl
+    c --> ctl
+    ctl --> plan["Compare desired and observed state"]
+    plan --> mode{"Publication policy"}
+    mode -->|Automatic| run["Execute eligible steps"]
+    mode -->|Manual| confirm["Operator reviews and confirms a step"]
+    confirm --> run
+    run --> edge["Configure and verify Caddy SNI route"]
+    edge -->|Sea policy requires verified ingress| pub["Publish Cloudflare CNAME"]
+    run --> dns["Update and verify OxiDNS view"]
+```
+
+File and Nacos accept the same YAML format. If the file disappears, a Nacos read fails, or the YAML is invalid, the Agent logs the error and retries. The Controller retains the last accepted snapshot. To withdraw everything declared by that source, submit a valid document containing both `backends: []` and `publications: []`.
+
+### How traffic reaches the service
+
+The Sea example gives the same hostname different DNS answers. Public clients resolve a CNAME pointing to the public ingress and connect through Caddy. Internal clients resolve the Gateway VIP and connect directly. The Gateway routes both requests to the application using the HTTPRoute.
+
+```mermaid
+flowchart LR
+    public["Public client"] -.->|DNS lookup| cf["Cloudflare: CNAME to ingress hostname"]
+    public -->|TLS to public ingress| caddy["Caddy"]
+    caddy -->|Forward by SNI| gw["Gateway VIP"]
+    internal["Internal client"] -.->|DNS lookup| oxi["OxiDNS: Gateway A or AAAA"]
+    internal -->|TLS to Gateway address| gw
+    gw -->|HTTPRoute| app["Application Service"]
+```
+
+## Quick start
+
+From the repository root, use Go 1.27.4 to build Portolan and run the local publication scenario. The tests exercise publication, repair of a changed ingress route, and withdrawal using temporary state and test doubles. They require no cluster or cloud credentials.
+
+```sh
+go build ./cmd/portolan
+go test ./tests/integration -run 'TestSeaLifecycle|TestWatchToPeriodicRepairAndWithdrawal' -count=1
+```
+
+To connect a live environment, choose a source guide. The Controller, Agents, and management CLI share the same binary. Give the Controller and each Agent a separate persistent database.
+
+| Source | Guide |
+| --- | --- |
+| Kubernetes Gateway API | [Sea deployment](examples/sea/README.md) covers RBAC, Gateway listener bindings, target setup, and credentials. |
+| Local YAML file | [File and Sea](examples/file/README.md) shows how to define a static backend, reference a Gateway from another source, and transfer hostname ownership. |
+| Nacos 3.x | [Nacos source](examples/nacos/README.md) covers configuration coordinates, read credentials, source permissions, and diagnostic logs. |
+
+For Sea, configure the target addresses and credentials as described in the guide. Set the publication policy's `mode` to `manual` if you want to review changes before applying them. Start the Controller and Agent in separate terminals.
+
+```sh
+./portolan controller examples/sea/controller.json
+```
+
+```sh
+./portolan agent examples/sea/agent.json
+```
+
+With `PORTOLAN_ADMIN_TOKEN` set in the management terminal, inspect the plan. It shows the observed target state, proposed steps, and confirmation values.
+
+```sh
+export PORTOLAN_URL=http://127.0.0.1:9080
+./portolan plan
+```
+
+## Development and further reading
+
+- Run `go test ./...` for the full test suite. [Local integration test coverage](examples/sea/README.md#本地验收使用的组件)
+- The Sea and Nacos 3.2.4 deployment test verified IPv4 and IPv6 HTTPS through Caddy and the Gateway, internal DNS answers, and the creation, update, and withdrawal of authoritative Cloudflare CNAME records. [Deployment test results](docs/nacos-acceptance.md)
+- For ownership, adoption, and recovery after partial writes, see the [project requirements](docs/requirements.md) and [publisher contract](docs/publisher-contract.md).
