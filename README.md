@@ -48,6 +48,8 @@ flowchart LR
     gw -->|HTTPRoute| app["Application Service"]
 ```
 
+The example still publishes to Cloudflare. For a private network with Caddy and RFC 2136 only, follow the [private-only setup](examples/sea/README.md#仅使用内网目标).
+
 ## Quick start
 
 From the repository root, use Go 1.27.4 to build Portolan and run the local publication scenario. The tests exercise publication, repair of a changed ingress route, and withdrawal using temporary state and test doubles. They require no cluster or cloud credentials.
@@ -103,7 +105,9 @@ For example, a failed write can appear in the failures list as follows.
 {"Target":"edge","Object":"edge/blog.example.com/SNI/0","Owner":"sea","Backend":"sea-gateway","Stage":"write","Outcome":"not written","Reason":"repair write permission and confirm a new plan","Recovery":"repair_permission","Count":1,"ObservedAt":"2026-12-12T09:00:00Z","NextRetry":null}
 ```
 
-Restore write access and review a new plan before explicitly confirming the step. An ordinary read cannot prove write access. A successful query exits zero even with unresolved problems. Authentication, transport or invalid responses produce a nonzero exit code. See the [publisher contract](docs/publisher-contract.md) for retry and recovery rules.
+Restore write access and review a new plan before explicitly confirming the step. An ordinary read cannot prove write access. For failures with `Recovery: backoff`, `NextRetry` is the earliest retry time. The next reconciliation may run later. See the [recovery guide](docs/publisher-contract.md#故障处理).
+
+A successful status query exits zero even with unresolved problems. Check `Overview.Result` and `Overview.Problems` before treating a run as complete. Authentication, transport or invalid responses produce a nonzero exit code.
 
 ### RFC 2136 DNS target
 
@@ -128,5 +132,6 @@ Supply the credential environment variables referenced by the config. When the A
 ## Development and further reading
 
 - Run `go test ./...` for the full test suite. [Local integration test coverage](examples/sea/README.md#本地验收使用的组件)
+- [Private-network reconciliation tests](docs/controller-acceptance.md) covered 20 hostnames, 80 HTTPS probes, target outages, interrupted writes and credential rotation with Gateway API, Caddy and an RFC 2136 primary zone. This run excluded Cloudflare.
 - The historical Sea and Nacos 3.2.4 deployment test verified IPv4 and IPv6 HTTPS through Caddy and the Gateway, internal DNS answers, and the creation, update, and withdrawal of authoritative Cloudflare CNAME records. [Deployment test results](docs/nacos-acceptance.md)
 - For ownership, adoption, and recovery after partial writes, see the [project requirements](docs/requirements.md) and [publisher contract](docs/publisher-contract.md).
