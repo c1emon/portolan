@@ -9,9 +9,14 @@ import (
 	p "github.com/c1emon/portolan/internal/publication"
 	pub "github.com/c1emon/portolan/internal/publisher"
 	"github.com/c1emon/portolan/internal/publisher/caddy"
+	"github.com/c1emon/portolan/internal/publisher/cloudflare"
+	"github.com/c1emon/portolan/internal/publisher/rfc2136"
+	cf "github.com/cloudflare/cloudflare-go/v7"
+	"github.com/cloudflare/cloudflare-go/v7/option"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -142,19 +147,64 @@ type barrier struct {
 
 func (a *barrier) Adopt(context.Context, pub.Change) pub.Result { panic("unexpected adopt") }
 func (a *barrier) Prepare(ctx context.Context, ch pub.Change, _ bool) (func() pub.Result, pub.Result) {
+	send, result := a.Adapter.(pub.Preparer).Prepare(ctx, ch, false)
+	if send == nil {
+		return nil, result
+	}
 	close(a.entered)
 	<-a.resume
-	return func() pub.Result { a.sent.Add(1); return a.Adapter.Write(ctx, ch) }, pub.Result{}
+	return func() pub.Result { a.sent.Add(1); return send() }, pub.Result{}
+}
+func wireTarget(t *testing.T, l *lab, id string) pub.Adapter {
+	if id == "internal" {
+		target := l.cfg.Platform.Targets[id]
+		target.Zone = "apps.example.com"
+		l.cfg.Platform.Targets[id] = target
+		key, secret := "test.apps.example.com.", fixtureKey("local")
+		addr := signedExampleZone(t, "local", key, secret)
+		a, err := rfc2136.New(addr, target.Zone, key, "local", secret)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+	active := new(activeServer)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" {
+			t.Error("unexpected HTTP mutation")
+			w.WriteHeader(409)
+			return
+		}
+		if id == "edge" {
+			active.ServeHTTP(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/dns_records") {
+			fmt.Fprint(w, `{"success":true,"result":[],"result_info":{"total_pages":1}}`)
+			return
+		}
+		fmt.Fprint(w, `{"success":true,"result":{"id":"zone","name":"example.com","account":{"id":"account"}}}`)
+	}))
+	t.Cleanup(srv.Close)
+	if id == "edge" {
+		return &caddy.Adapter{URL: srv.URL, Server: "edge", Identity: "edge-device", Listen: ":443", Client: srv.Client()}
+	}
+	return &cloudflare.Adapter{Client: cf.NewClient(option.WithBaseURL(srv.URL), option.WithAPIToken("testing"), option.WithMaxRetries(0)), ZoneID: "zone", Zone: "example.com"}
 }
 func TestFinalPreflight(t *testing.T) {
 	for _, id := range []string{"edge", "public", "internal"} {
 		for _, event := range []string{"withdraw", "manual", "cancel", "transfer"} {
 			t.Run(id+"/"+event, func(t *testing.T) {
 				l := setup(t)
-				a := &barrier{Adapter: l.ad[id], entered: make(chan struct{}), resume: make(chan struct{})}
+				a := &barrier{Adapter: wireTarget(t, l, id), entered: make(chan struct{}), resume: make(chan struct{})}
 				l.ad[id] = a
+				l.db.Close()
+				l.dbpath = filepath.Join(t.TempDir(), "wire.db")
+				l.open()
 				l.policy(func(p *plan.Policy) { p.Targets = map[string]plan.Options{id: {}} })
 				d := route()
+				d.Host = "blog.apps.example.com"
 				d.Addresses = d.Addresses[:1]
 				l.accept(snap(1, d))
 				ctx, cancel := context.WithCancel(l.ctx)
@@ -178,7 +228,7 @@ func TestFinalPreflight(t *testing.T) {
 					s := snap(1, d)
 					s.Source = "other"
 					l.accept(s)
-					if err := l.engine.Transfer(ctx, "edge/"+host, "sea", "other"); err != nil {
+					if err := l.engine.Transfer(ctx, "edge/"+d.Host, "sea", "other"); err != nil {
 						t.Fatal(err)
 					}
 				}
