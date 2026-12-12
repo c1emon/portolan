@@ -31,6 +31,8 @@ Adapter 的 Scope 核实主区 SOA 和身份成功。用同一密钥分别尝试
 
 在提交 `d168ca7` 加入跨查询一致性检查后，使用同版本的本地 Technitium 主区复测。Adapter 创建、修改、撤回 CNAME 均返回 Verified。分别指向双栈目标和不存在的目标时，原名称的 NS、A、AAAA、CNAME 四次查询返回一致的别名和 TTL。撤回后，这四种查询和标记 TXT 查询均返回权威 NXDOMAIN。
 
+提交 `1618391` 增加名称存在性检查后，在相同版本和授权下重建主区。发布前与全部撤回后，`web.apps.primary.test` 仅有手工 TXT，NS、A、AAAA、CNAME 四种查询均返回权威 NODATA（NOERROR、空回答、本区 SOA）。不存在的 `edge.apps.primary.test` 对这四种查询均返回权威 NXDOMAIN。Adapter 为前者创建双栈地址，为后者创建并修改别名，随后逐项撤回，7 次 Write 均返回 Verified。最终手工 TXT 仍为 `manual`，两处标记 TXT 均返回 NXDOMAIN。
+
 ## 条件转发区
 
 第一台将 `forward.test` 转发到第二台的同名主区，并在本地预置身份 TXT 和一条 A。分别对第一台发送带签名的查询，结果如下。
