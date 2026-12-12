@@ -41,10 +41,16 @@ type probe struct {
 }
 type monitor struct {
 	sync.Mutex
+	gates    sync.Map
 	now      func() time.Time
 	faults   map[faultKey]fault
 	probes   map[faultKey]*probe
 	observed map[faultKey]time.Time
+}
+
+func (m *monitor) gate(scope string) *sync.RWMutex {
+	lock, _ := m.gates.LoadOrStore(scope, new(sync.RWMutex))
+	return lock.(*sync.RWMutex)
 }
 
 func newMonitor() *monitor {

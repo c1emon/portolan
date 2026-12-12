@@ -185,6 +185,11 @@ func (c *Engine) mutateDNS(ctx context.Context, s plan.Step, r plan.Report) (pub
 	if send == nil {
 		return result, nil
 	}
+	release := c.reserve(ctx, s)
+	if release == nil {
+		return pub.Result{Status: pub.Rejected, Reason: "not dispatched"}, nil
+	}
+	defer release()
 	maps.Copy(c.state.Inventory, pending)
 	if err := c.save(); err != nil {
 		return pub.Result{}, err

@@ -258,9 +258,12 @@ func (c *Engine) observeTargets(ctx context.Context, in plan.Input) plan.Report 
 			in.Errors[g] = "target unavailable"
 			continue
 		}
+		gate := c.health.gate(c.state.Scopes[n[0]])
+		gate.RLock()
 		o := c.health.observe(ctx, n[0], a)
 		scope, e := o.scope, o.err
 		if e != nil || scope != c.state.Scopes[n[0]] {
+			gate.RUnlock()
 			in.Errors[g] = "target identity unconfirmed"
 			if e != nil && c.platform.Targets[n[0]].Type == "rfc2136" {
 				in.Errors[g] += ": " + e.Error()
@@ -268,6 +271,7 @@ func (c *Engine) observeTargets(ctx context.Context, in plan.Input) plan.Report 
 			continue
 		}
 		v, e := o.get(n[1])
+		gate.RUnlock()
 		if e != nil {
 			in.Errors[g] = e.Error()
 			continue

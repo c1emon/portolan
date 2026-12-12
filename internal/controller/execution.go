@@ -27,6 +27,8 @@ retry:
 	}
 	expected := c.state.Scopes[s.Target]
 	c.mu.Unlock()
+	gate := c.health.gate(expected)
+	gate.RLock()
 	send, result := preflight.Prepare(ctx, change, s.Action == "adopt")
 	if _, shared := a.(pub.Snapshotter); !shared && send != nil {
 		p := c.health.identity(ctx, s.Target, a)
@@ -35,6 +37,7 @@ retry:
 			result = pub.Result{Status: pub.Rejected, Recovery: pub.Retry, Reason: "identity unavailable"}
 		}
 	}
+	gate.RUnlock()
 	c.mu.Lock()
 	if send == nil && generation == c.configRevision {
 		return nil, result
@@ -77,6 +80,11 @@ func (c *Engine) execute(ctx context.Context, s plan.Step, r plan.Report) (pub.R
 	if send == nil {
 		return result, nil
 	}
+	release := c.reserve(ctx, s)
+	if release == nil {
+		return pub.Result{Status: pub.Rejected, Reason: "not dispatched"}, nil
+	}
+	defer release()
 	if s.Action == "delete" {
 		var next []plan.Item
 		for _, candidate := range r.Steps {
@@ -214,4 +222,25 @@ func (c *Engine) dispatch(ctx context.Context, s plan.Step, send func() pub.Resu
 	c.epoch[s.Target]++
 	c.revision++
 	return result
+}
+
+// Older observers may have left mu before the busy flag was published.
+// Drain them before saving the attempt. Never wait on the scope under mu.
+func (c *Engine) reserve(ctx context.Context, s plan.Step) func() {
+	gate := c.health.gate(c.state.Scopes[s.Target])
+	if !gate.TryLock() {
+		revision := c.revision
+		c.mu.Unlock()
+		gate.Lock()
+		c.mu.Lock()
+		if revision != c.revision {
+			gate.Unlock()
+			return nil
+		}
+	}
+	if !c.allowed(ctx) || c.storageErr != nil {
+		gate.Unlock()
+		return nil
+	}
+	return gate.Unlock
 }
