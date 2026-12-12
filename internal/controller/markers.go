@@ -137,10 +137,16 @@ func (c *Engine) mutateDNS(ctx context.Context, s plan.Step, r plan.Report) (pub
 	}
 	steps := []plan.Step{s}
 	keys := []string{s.Key()}
-	approved := approvedMembers(s, r)
+	approved := map[string]*pub.Value{}
 	if s.RRset != "" {
 		for _, other := range r.Steps {
-			if other.RRset == s.RRset && other.Key() != s.Key() {
+			if other.RRset != s.RRset {
+				continue
+			}
+			if s.GroupToken != "" && other.GroupToken == s.GroupToken && dependencies(other, r) {
+				approved[other.Proof] = other.Want
+			}
+			if other.Key() != s.Key() {
 				steps = append(steps, other)
 				keys = append(keys, other.Key())
 			}

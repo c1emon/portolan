@@ -1,6 +1,8 @@
 # Portolan
 
-Publish a service hostname to a Caddy TLS ingress, Cloudflare public DNS, an OxiDNS internal view, or an RFC 2136 authoritative DNS zone from a Kubernetes HTTPRoute, a local YAML file, or a Nacos configuration item.
+Publish a service hostname to a Caddy TLS ingress, Cloudflare public DNS, or an RFC 2136 authoritative DNS zone from a Kubernetes HTTPRoute, a local YAML file, or a Nacos configuration item.
+
+OxiDNS is deprecated and removed in this release. Old configurations fail at startup or are rejected on reload. [Upgrade and recovery](docs/publisher-contract.md#旧版本升级)
 
 ## Why use it?
 
@@ -27,21 +29,21 @@ flowchart TD
     confirm --> run
     run --> edge["Configure and verify Caddy SNI route"]
     edge -->|Sea policy requires verified ingress| pub["Publish Cloudflare CNAME"]
-    run --> dns["Update and verify OxiDNS view"]
+    run --> dns["Optional RFC 2136 private zone"]
 ```
 
 File and Nacos accept the same YAML format. If the file disappears, a Nacos read fails, or the YAML is invalid, the Agent logs the error and retries. The Controller retains the last accepted snapshot. To withdraw everything declared by that source, submit a valid document containing both `backends: []` and `publications: []`.
 
 ### How traffic reaches the service
 
-The Sea example gives the same hostname different DNS answers. Public clients resolve a CNAME pointing to the public ingress and connect through Caddy. Internal clients resolve the Gateway VIP and connect directly. The Gateway routes both requests to the application using the HTTPRoute.
+The [optional Sea configuration](examples/sea/controller-private.json) gives the same hostname different DNS answers. Public clients resolve a CNAME pointing to the public ingress and connect through Caddy. Internal clients resolve the Gateway VIP and connect directly. The Gateway routes both requests to the application using the HTTPRoute.
 
 ```mermaid
 flowchart LR
     public["Public client"] -.->|DNS lookup| cf["Cloudflare: CNAME to ingress hostname"]
     public -->|TLS to public ingress| caddy["Caddy"]
     caddy -->|Forward by SNI| gw["Gateway VIP"]
-    internal["Internal client"] -.->|DNS lookup| oxi["OxiDNS: Gateway A or AAAA"]
+    internal["Internal client"] -.->|DNS lookup| dns["RFC 2136: Gateway A or AAAA"]
     internal -->|TLS to Gateway address| gw
     gw -->|HTTPRoute| app["Application Service"]
 ```
@@ -52,7 +54,7 @@ From the repository root, use Go 1.27.4 to build Portolan and run the local publ
 
 ```sh
 go build ./cmd/portolan
-go test ./tests/integration -run 'TestSeaLifecycle|TestWatchToPeriodicRepairAndWithdrawal' -count=1
+go test ./tests/integration -run 'TestExampleAssembly|TestSeaLifecycle|TestWatchToPeriodicRepairAndWithdrawal' -count=1
 ```
 
 To connect a live environment, choose a source guide. The Controller, Agents, and management CLI share the same binary. Give the Controller and each Agent a separate persistent database.
@@ -103,5 +105,5 @@ Supply the credential environment variables referenced by the config. When the A
 ## Development and further reading
 
 - Run `go test ./...` for the full test suite. [Local integration test coverage](examples/sea/README.md#本地验收使用的组件)
-- The Sea and Nacos 3.2.4 deployment test verified IPv4 and IPv6 HTTPS through Caddy and the Gateway, internal DNS answers, and the creation, update, and withdrawal of authoritative Cloudflare CNAME records. [Deployment test results](docs/nacos-acceptance.md)
+- The historical Sea and Nacos 3.2.4 deployment test verified IPv4 and IPv6 HTTPS through Caddy and the Gateway, internal DNS answers, and the creation, update, and withdrawal of authoritative Cloudflare CNAME records. [Deployment test results](docs/nacos-acceptance.md)
 - For ownership, adoption, and recovery after partial writes, see the [project requirements](docs/requirements.md) and [publisher contract](docs/publisher-contract.md).

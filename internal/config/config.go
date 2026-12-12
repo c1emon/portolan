@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -21,15 +22,12 @@ import (
 	pub "github.com/c1emon/portolan/internal/publisher"
 	"github.com/c1emon/portolan/internal/publisher/caddy"
 	"github.com/c1emon/portolan/internal/publisher/cloudflare"
-	"github.com/c1emon/portolan/internal/publisher/oxidns"
 	"github.com/c1emon/portolan/internal/publisher/rfc2136"
 )
 
 type Connection struct {
-	URL, CredentialRef, Username, Server, Identity, Listen, ZoneID, File, Resolver, Probe, IdentityName string
-	LocalResolver, KeyName                                                                              string
-	Insert                                                                                              *int
-	ManualZones, ManualHosts, ManualAliases                                                             []string
+	URL, CredentialRef, Server, Identity, Listen, ZoneID, KeyName string
+	Insert                                                        *int
 }
 type Controller struct {
 	Platform                    plan.Platform
@@ -93,7 +91,13 @@ func Read(path string, out any) error {
 	}
 	// The standard decoder accepts duplicate keys and matches struct fields
 	// without regard to case. Check for shadowed configuration before use.
-	return CheckUniqueJSONKeys(b)
+	if err := CheckUniqueJSONKeys(b); err != nil {
+		return err
+	}
+	if c, ok := out.(*Controller); ok {
+		return c.checkPublishers()
+	}
+	return nil
 }
 
 // CheckUniqueJSONKeys rejects shadowed fields in an already decoded JSON document.
@@ -168,7 +172,33 @@ func Loopback(host string) bool { return host == "localhost" || net.ParseIP(host
 func HTTP() *http.Client {
 	return &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
+
+// Reject retired publishers before resolving even unrelated credentials.
+func (c Controller) checkPublishers() error {
+	var removed, unknown []string
+	for id, t := range c.Platform.Targets {
+		switch t.Type {
+		case "caddy", "cloudflare", "rfc2136":
+		case "oxidns":
+			removed = append(removed, id)
+		default:
+			unknown = append(unknown, id)
+		}
+	}
+	if len(removed) > 0 {
+		slices.Sort(removed)
+		return fmt.Errorf("publisher type oxidns removed for targets %q", removed)
+	}
+	if len(unknown) > 0 {
+		slices.Sort(unknown)
+		return fmt.Errorf("unknown publisher type for targets %q", unknown)
+	}
+	return nil
+}
 func (c Controller) Adapters() (map[string]pub.Adapter, error) {
+	if err := c.checkPublishers(); err != nil {
+		return nil, err
+	}
 	out := map[string]pub.Adapter{}
 	for id, t := range c.Platform.Targets {
 		v, ok := c.Connections[id]
@@ -214,21 +244,6 @@ func (c Controller) Adapters() (map[string]pub.Adapter, error) {
 				return nil, fmt.Errorf("connection %s: %w", id, err)
 			}
 			out[id] = a
-		case "oxidns":
-			if v.Username != "" && token == "" || !SafeURL(v.URL) || !p.Host(v.Probe) || !p.Host(v.IdentityName) || v.Identity == "" || v.File == "" || v.IdentityName == v.Probe || t.View == "" {
-				return nil, fmt.Errorf("invalid OxiDNS connection")
-			}
-			if _, _, e := net.SplitHostPort(v.Resolver); e != nil {
-				return nil, fmt.Errorf("invalid view resolver")
-			}
-			a := &oxidns.Adapter{File: v.File, Probe: v.Probe, Identity: v.Identity, IdentityName: v.IdentityName, ManualZones: v.ManualZones, ManualHosts: v.ManualHosts, ManualAliases: v.ManualAliases, Runtime: oxidns.Live{Username: v.Username, URL: v.URL, Token: token, Resolver: v.Resolver, Client: HTTP()}}
-			if v.LocalResolver != "" {
-				if _, _, err := net.SplitHostPort(v.LocalResolver); err != nil || v.LocalResolver == v.Resolver {
-					return nil, fmt.Errorf("expected a distinct local-only view resolver")
-				}
-				a.Local = oxidns.Live{Resolver: v.LocalResolver}
-			}
-			out[id] = a
 		default:
 			return nil, fmt.Errorf("unknown publisher type %s", t.Type)
 		}
@@ -236,6 +251,9 @@ func (c Controller) Adapters() (map[string]pub.Adapter, error) {
 	return out, nil
 }
 func (c Controller) Tokens() (map[string]string, error) {
+	if err := c.checkPublishers(); err != nil {
+		return nil, err
+	}
 	out := map[string]string{}
 	admin, e := Secret(c.AdminCredential)
 	if e != nil {

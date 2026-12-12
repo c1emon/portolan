@@ -424,10 +424,6 @@ func classify(s *Step, known map[string]bool, g string) {
 			s.Action, s.Reason = "conflict", "record identity changed type"
 			return
 		}
-		if member.ManualOnly {
-			s.Action, s.Reason = "conflict", "object belongs to manual configuration"
-			return
-		}
 		if s.Want == nil {
 			s.Action = "delete"
 			return

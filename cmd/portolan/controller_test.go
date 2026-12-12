@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -24,8 +26,9 @@ import (
 // source or leave the previous automatic policy active after credential rotation.
 func TestControllerReloadWhileTargetOffline(t *testing.T) {
 	var online atomic.Bool
-	var writes atomic.Int32
+	var writes, requests atomic.Int32
 	edge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
 		if !online.Load() {
 			http.Error(w, "offline", 503)
 			return
@@ -65,7 +68,19 @@ func TestControllerReloadWhileTargetOffline(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	cfg.Platform.Targets["legacy"] = plan.Target{Type: "oxidns"}
+	cfg.Connections["legacy"] = config.Connection{CredentialRef: "sensitive-ref"}
 	writeConfig()
+	if err := serve(t.Context(), path); err == nil || !strings.Contains(err.Error(), "oxidns removed") || requests.Load() != 0 {
+		t.Fatal("startup accepted retired target or contacted a publisher")
+	}
+	delete(cfg.Platform.Targets, "legacy")
+	delete(cfg.Connections, "legacy")
+	writeConfig()
+	logs := &reloadLog{}
+	previous := log.Writer()
+	log.SetOutput(logs)
+	defer log.SetOutput(previous)
 	ctx, stop := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() { done <- serve(ctx, path) }()
@@ -112,6 +127,21 @@ func TestControllerReloadWhileTargetOffline(t *testing.T) {
 	}
 	await("offline target prevented snapshot acceptance", func() bool { status, _ := request("POST", "/snapshot", "old", body); return status == 204 })
 	cfg.SourceCredentials["sea"] = "TEST_SOURCE_2"
+	cfg.Platform.Targets["legacy"] = plan.Target{Type: "oxidns"}
+	cfg.Connections["legacy"] = config.Connection{CredentialRef: "sensitive-ref"}
+	writeConfig()
+	await("retired target was not diagnosed", func() bool {
+		request("POST", "/snapshot", "old", body)
+		return logs.rejected.Load()
+	})
+	if status, _ := request("POST", "/snapshot", "new", body); status != 401 || logs.leaked.Load() {
+		t.Fatal("rejected reload installed credentials or leaked config")
+	}
+	if status, _ := request("POST", "/snapshot", "old", body); status != 204 {
+		t.Fatal("old credential lost")
+	}
+	delete(cfg.Platform.Targets, "legacy")
+	delete(cfg.Connections, "legacy")
 	cfg.Platform.Policies["publish"] = plan.Policy{Mode: "manual", Targets: map[string]plan.Options{"edge": {}}}
 	writeConfig()
 	await("credential or manual policy not installed", func() bool {
@@ -131,4 +161,16 @@ func TestControllerReloadWhileTargetOffline(t *testing.T) {
 	if writes.Load() != 0 {
 		t.Fatal("recovery used obsolete automatic authority")
 	}
+}
+
+type reloadLog struct{ rejected, leaked atomic.Bool }
+
+func (l *reloadLog) Write(b []byte) (int, error) {
+	if bytes.Contains(b, []byte("sensitive-ref")) {
+		l.leaked.Store(true)
+	}
+	if bytes.Contains(b, []byte("oxidns removed")) && bytes.Contains(b, []byte("legacy")) {
+		l.rejected.Store(true)
+	}
+	return len(b), nil
 }

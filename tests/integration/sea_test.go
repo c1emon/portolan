@@ -78,8 +78,11 @@ type lab struct {
 
 func setup(t *testing.T) *lab {
 	t.Helper()
+	return exampleLab(t, "testdata/controller.json")
+}
+func exampleLab(t *testing.T, path string) *lab {
 	l := &lab{t: t, ctx: t.Context(), targets: map[string]*target{}, ad: map[string]pub.Adapter{}, dbpath: filepath.Join(t.TempDir(), "controller.db")}
-	if e := config.Read("../../examples/sea/controller.json", &l.cfg); e != nil {
+	if e := config.Read(path, &l.cfg); e != nil {
 		t.Fatal(e)
 	}
 	for id, v := range l.cfg.Platform.Targets {
@@ -90,6 +93,9 @@ func setup(t *testing.T) *lab {
 		a := &target{scope: id, types: types, records: map[string][]pub.Member{}}
 		l.targets[id] = a
 		l.ad[id] = a
+		if v.Type == "rfc2136" {
+			l.ad[id] = &markerTarget{target: a}
+		}
 	}
 	l.open()
 	t.Cleanup(func() { l.db.Close() })
@@ -366,11 +372,15 @@ func TestBindingsAndCapability(t *testing.T) {
 		t.Fatal("rebound active ID")
 	}
 	l.ad["public"] = &renew
-	l.ad["alias"] = &renew
-	if e := l.engine.Configure(l.ctx, l.cfg.Platform, l.ad); e == nil {
-		t.Fatal("overlap accepted")
+	for _, id := range []string{"edge", "public"} {
+		l.cfg.Platform.Targets["alias"] = l.cfg.Platform.Targets[id]
+		l.ad["alias"] = l.ad[id]
+		if err := l.engine.Configure(l.ctx, l.cfg.Platform, l.ad); err == nil || !strings.Contains(err.Error(), "overlapping target scopes") {
+			t.Fatalf("%s overlap: %v", id, err)
+		}
+		delete(l.ad, "alias")
+		delete(l.cfg.Platform.Targets, "alias")
 	}
-	delete(l.ad, "alias")
 	limited := renew
 	limited.types = []string{"A", "AAAA"}
 	l.ad["public"] = &limited
@@ -538,7 +548,7 @@ func TestSharedReferenceConflict(t *testing.T) {
 		})
 	}
 }
-func TestIndependentDNSModesAndOxiAdoption(t *testing.T) {
+func TestIndependentDNSModes(t *testing.T) {
 	l := setup(t)
 	l.policy(func(p *plan.Policy) {
 		p.Targets["public"] = plan.Options{Record: &plan.Record{Mode: "address", Source: "platform", Addresses: []string{"192.0.2.10"}}}
@@ -549,20 +559,8 @@ func TestIndependentDNSModesAndOxiAdoption(t *testing.T) {
 		t.Fatal("public address source")
 	}
 	w := *l.step("internal", "CNAME").Want
-	ox := l.targets["internal"]
-	ox.records[host] = []pub.Member{{ID: "manual", ManualOnly: true, Value: w}}
-	adopt := func() error { return l.engine.Adopt(l.ctx, controller.Confirmation(l.step("internal", "CNAME"))) }
-	if adopt() == nil {
-		t.Fatal("manual file adopted without migration")
-	}
-	ox.records[host][0].ManualOnly = false
-	ox.pending = true
-	if adopt() == nil {
-		t.Fatal("unloaded migration accepted")
-	}
-	ox.pending = false
-	if e := adopt(); e != nil {
-		t.Fatal(e)
+	if w.Data != "inside.example.net" {
+		t.Fatal(w)
 	}
 }
 
@@ -608,29 +606,5 @@ func TestAdoptSingleCloudflareMember(t *testing.T) {
 	l.run()
 	if cf.records[host][0].Value != value || cf.records[host][1].Data != "192.0.2.30" {
 		t.Fatal("adoption changed another member")
-	}
-}
-
-func TestExampleAssembly(t *testing.T) {
-	var cfg config.Controller
-	if err := config.Read("../../examples/sea/controller.json", &cfg); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("CF_DNS_TOKEN", "fixture-dns")
-	t.Setenv("PORTOLAN_ADMIN_TOKEN", "fixture-admin")
-	t.Setenv("PORTOLAN_SEA_TOKEN", "fixture-source")
-	if _, err := cfg.Tokens(); err != nil {
-		t.Fatal(err)
-	}
-	adapters, err := cfg.Adapters()
-	if err != nil {
-		t.Fatal(err)
-	}
-	caps := map[string][]string{}
-	for id, a := range adapters {
-		caps[id] = a.Types()
-	}
-	if err = cfg.Platform.Validate(caps); err != nil {
-		t.Fatal(err)
 	}
 }

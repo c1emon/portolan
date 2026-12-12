@@ -10,6 +10,8 @@ go build ./cmd/portolan
 ./portolan agent examples/file/agent.json
 ```
 
+默认配置只发布 Caddy 和 Cloudflare。表中内网记录仅在改用 [controller-private.json](controller-private.json) 时生成，按 [Sea 运行条件](../sea/README.md#运行条件) 配置独立权威区、身份和 TSIG。保留 Sea Agent 的 Gateway 观测，避免同时用 HTTPRoute 声明同名 blog。
+
 | 声明 | 地址由谁维护 | 计划 |
 | --- | --- | --- |
 | wiki.example.com | File，在 services.yaml 定义 docker-traefik | Caddy 转发至 192.0.2.25:8443，内网 A 记录为 192.0.2.25 |
@@ -55,6 +57,8 @@ openspec validate --all --strict
 
 ## 内网故障恢复实测
 
+以下为移除 OxiDNS 前的旧版验收记录，未验证 RFC 2136。
+
 在 Linux VM 与 Kubernetes Gateway 上，用真实 Caddy、OxiDNS 和独立 bbolt 状态库验证了以下操作。先将一个 Sea 已发布的域名显式移交给 File，保留原 HTTPRoute，使 Sea 在恢复后仍会重报同名声明。
 
 | 故障 | 观测结果 |
@@ -63,4 +67,4 @@ openspec validate --all --strict
 | 测试代理收到 Controller 接受 File 快照的 HTTP 204，随即断开 Agent 连接 | 下一次上报沿用同一版本，内容逐字节相同，Controller 再次返回 204。 |
 | OxiDNS 加载地址更新后，测试代理截住 reload 回执 | 从 DNS 直接读到新地址后向 Controller 发送 SIGKILL。使用原数据库重启，SNI 和 A 各保留一个原受管 ID，Sea 重报后归属仍为 File，双栈 HTTPS 请求返回预期回显。 |
 
-对应的自动化回归可用 `go test ./tests/integration -run '^TestFileTransferRecoversCommittedDNSUpdate$' -count=1` 单独重跑。该回归用内存 DNS 目标复现写入已生效、回执尚未持久化的中断时序。
+当前版本使用 RFC 2136 标记替身，对应的自动化回归可用 `go test ./tests/integration -run '^TestFileTransferRecoversCommittedDNSUpdate$' -count=1` 单独重跑。该回归用内存 DNS 目标复现写入已生效、回执尚未持久化的中断时序。

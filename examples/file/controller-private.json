@@ -1,0 +1,27 @@
+{
+  "listen": "127.0.0.1:9080",
+  "database": "controller.db",
+  "adminCredential": "PORTOLAN_ADMIN_TOKEN",
+  "sourceCredentials": {"sea":"PORTOLAN_SEA_TOKEN","infra-file":"PORTOLAN_FILE_TOKEN"},
+  "platform": {
+    "targets": {
+      "edge": {"type":"caddy","port":443},
+      "public": {"type":"cloudflare","zone":"example.com","defaults":{"record":{"mode":"cname","target":"ingress.example.net"},"ttl":1,"proxied":true}},
+      "private-auth": {"type":"rfc2136","zone":"example.com","view":"sea","defaults":{"record":{"mode":"address","source":"backend"},"ttl":60}}
+    },
+    "policies": {"sea-edge":{"mode":"auto","targets":{"edge":{},"public":{"proxied":false,"dependsOn":"edge"},"private-auth":{}}}},
+    "backendSources": {
+      "docker-traefik": {"source":"infra-file"},
+      "sea-gateway": {"source":"sea","gateway":"gateway/public"}
+    },
+    "bindings":[
+      {"source":"infra-file","entrance":"edge","defaultBackend":"docker-traefik","allowedBackends":["docker-traefik","sea-gateway"],"defaultPolicy":"sea-edge","allowedPolicies":["sea-edge"]},
+      {"source":"sea","gateway":"gateway/public","listener":"app-https","entrance":"edge","defaultBackend":"sea-gateway","allowedBackends":["sea-gateway"],"defaultPolicy":"sea-edge","allowedPolicies":["sea-edge"]}
+    ]
+  },
+  "connections": {
+    "edge":{"url":"http://127.0.0.1:2019","server":"edge","identity":"sea-edge-server","listen":":443","insert":0},
+    "public":{"zoneID":"0123456789abcdef0123456789abcdef","credentialRef":"CF_DNS_TOKEN"},
+    "private-auth":{"server":"192.0.2.53:53","keyName":"private.example.com.","credentialRef":"PORTOLAN_PRIVATE_TSIG","identity":"private-example-01"}
+  }
+}
