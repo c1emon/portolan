@@ -3,7 +3,9 @@ package controller
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"fmt"
+	"log"
 	"reflect"
 	"slices"
 	"sync"
@@ -92,7 +94,7 @@ func (c *Engine) calculate(ctx context.Context) plan.Report {
 	if c.storageErr != nil {
 		return plan.Report{Issues: []string{"persistent state unavailable"}}
 	}
-	in := plan.Input{Platform: c.platform, Inventory: c.state.Inventory, Owners: c.state.Owners, Views: map[string]pub.View{}, Errors: map[string]string{}, Waiting: map[plan.Association]bool{}, PendingBackends: map[plan.Association]string{}}
+	in := plan.Input{Platform: c.platform, Scopes: c.state.Scopes, Inventory: c.state.Inventory, Owners: c.state.Owners, Views: map[string]pub.View{}, Errors: map[string]string{}, Waiting: map[plan.Association]bool{}, PendingBackends: map[plan.Association]string{}}
 	names := map[string][2]string{}
 	add := func(t, h string) { names[plan.Group(t, h)] = [2]string{t, h} }
 	for src, v := range c.state.Sources {
@@ -125,6 +127,9 @@ func (c *Engine) calculate(ctx context.Context) plan.Report {
 		scope, e := a.Scope(ctx)
 		if e != nil || scope != c.state.Scopes[n[0]] {
 			in.Errors[g] = "target identity unconfirmed"
+			if e != nil && c.platform.Targets[n[0]].Type == "rfc2136" {
+				in.Errors[g] += ": " + e.Error()
+			}
 			continue
 		}
 		v, e := a.Read(ctx, n[1])
@@ -152,6 +157,8 @@ func (c *Engine) calculate(ctx context.Context) plan.Report {
 			report.Steps[n].Reason = "waiting for verified entrance " + step.DependsOn
 		}
 	}
+	bindDNSRemovals(&report)
+	groupConfirmations(&report)
 	return report
 }
 func (c *Engine) Plan(ctx context.Context) plan.Report {
@@ -160,6 +167,12 @@ func (c *Engine) Plan(ctx context.Context) plan.Report {
 	return c.calculate(ctx)
 }
 func Confirmation(s plan.Step) string {
+	if s.RRset != "" {
+		return s.GroupToken
+	}
+	return memberConfirmation(s)
+}
+func memberConfirmation(s plan.Step) string {
 	i := s.Item
 	i.Action = s.Action
 	if s.Action == "adopt" {
@@ -168,6 +181,9 @@ func Confirmation(s plan.Step) string {
 	i.Observed = s.Seen
 	i.ObservedAt = time.Time{}
 	i.Last = pub.Result{}
+	if s.Scope != "" {
+		return fmt.Sprintf("%x", sha256.Sum256([]byte(s.Scope+"\x00"+s.PolicyDigest+i.Confirmation())))
+	}
 	return i.Confirmation()
 }
 func (c *Engine) Transfer(ctx context.Context, entry, from, to string) error {
@@ -267,9 +283,26 @@ func (c *Engine) transferReferences(entry, source string, requireReady bool) ([]
 func (c *Engine) Adopt(ctx context.Context, token string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for _, s := range c.calculate(ctx).Steps {
+	r := c.calculate(ctx)
+	for _, s := range r.Steps {
 		if s.Action != "adopt" || s.MemberID == "" || s.Want == nil || Confirmation(s) != token {
 			continue
+		}
+		if c.platform.Targets[s.Target].Type == "rfc2136" {
+			if !dependencies(s, r) {
+				return fmt.Errorf("adoption dependency unverified")
+			}
+			if err := c.settle(r); err != nil {
+				return err
+			}
+			result, err := c.mutateDNS(ctx, s, r)
+			if err != nil {
+				return err
+			}
+			if result.Status != pub.Verified {
+				return fmt.Errorf("DNS adoption %s: %s", result.Status, result.Reason)
+			}
+			return nil
 		}
 		verifier, verifiesReload := c.adapters[s.Target].(pub.AdoptionVerifier)
 		for _, m := range s.Seen.Members {
@@ -321,6 +354,12 @@ func executable(action string) bool {
 func approvedMembers(selected plan.Step, r plan.Report) map[string]*pub.Value {
 	allowed := map[string]*pub.Value{}
 	for _, s := range r.Steps {
+		if selected.Scope != "" {
+			if selected.RRset != "" && s.RRset == selected.RRset && s.GroupToken != "" && s.GroupToken == selected.GroupToken && dependencies(s, r) {
+				allowed[s.Proof] = s.Want
+			}
+			continue
+		}
 		if s.Target != selected.Target || s.Key() != selected.Key() && (s.Mode != "auto" || !dependencies(s, r)) {
 			continue
 		}
@@ -358,6 +397,10 @@ func (c *Engine) run(ctx context.Context, confirmation string, refresh func()) (
 			return plan.Report{}, e
 		}
 		r := c.calculate(ctx)
+		if err := c.settle(r); err != nil {
+			c.mu.Unlock()
+			return r, err
+		}
 		progress := false
 		for _, s := range r.Steps {
 			k := s.Key()
@@ -390,7 +433,13 @@ func (c *Engine) run(ctx context.Context, confirmation string, refresh func()) (
 				}
 				continue
 			}
-			if attempted[k] && s.Action != "forget" {
+			attemptKey := k
+			if s.RRset != "" {
+				attemptKey = s.RRset
+			} else if s.Scope != "" && s.Action == "update" && s.Confirmed != nil && s.Confirmed.Data == s.Want.Data {
+				attemptKey += "/ttl"
+			}
+			if attempted[attemptKey] && s.Action != "forget" {
 				continue
 			}
 			if !executable(s.Action) {
@@ -409,13 +458,13 @@ func (c *Engine) run(ctx context.Context, confirmation string, refresh func()) (
 			} else if s.Mode != "auto" && !finishDelete {
 				continue
 			}
-			attempted[k] = true
+			attempted[attemptKey] = true
 			progress = true
 			i := s.Item
 			if s.Action == "forget" {
 				delete(c.state.Inventory, k)
 			} else {
-				if s.Action == "create" && (i.Proof == "" || i.RemoteID != "") {
+				if s.Action == "create" && (i.Proof == "" || i.RemoteID != "") && c.platform.Targets[s.Target].Type != "rfc2136" {
 					i.Proof = rand.Text()
 					i.RemoteID = ""
 				}
@@ -429,6 +478,24 @@ func (c *Engine) run(ctx context.Context, confirmation string, refresh func()) (
 					if len(next) > 0 {
 						c.state.Migrations[plan.Group(i.Target, i.Host)] = next
 					}
+				}
+				if c.platform.Targets[s.Target].Type == "rfc2136" {
+					result, err := c.mutateDNS(ctx, s, r)
+					if err != nil {
+						c.mu.Unlock()
+						return r, err
+					}
+					if confirmation != "" && result.Status != pub.Verified {
+						updated := c.calculate(ctx)
+						c.mu.Unlock()
+						return updated, fmt.Errorf("%s DNS %s: %s", k, result.Status, result.Reason)
+					}
+					if result.Status != pub.Verified {
+						// Background reconciliation has no caller to inspect this
+						// receipt, and a later successful read can replace Last.
+						log.Printf("RFC 2136 %s %s: %s: %s", k, s.Action, result.Status, result.Reason)
+					}
+					break
 				}
 				i.Action = s.Action
 				i.Observed = s.Seen

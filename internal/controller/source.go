@@ -82,6 +82,9 @@ func (c *Engine) resolvedClaim(source string, d p.Declaration) (plan.Claim, erro
 	if backend.Reason != "" {
 		return cl, fmt.Errorf("backend %s awaiting confirmation: %s", name, backend.Reason)
 	}
+	// Preserve the selected name even when the declaration used the binding's
+	// default. Equal addresses alone do not identify the authorized backend.
+	cl.Backend, cl.BackendObject = name, backend.Object
 	cl.Addresses, cl.Port = backend.Addresses, backend.Port
 	return cl, nil
 }

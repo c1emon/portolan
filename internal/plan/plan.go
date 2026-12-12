@@ -24,6 +24,10 @@ type Item struct {
 	Action          string
 	Observed        pub.View
 	ObservedAt      time.Time
+	Confirmed       *pub.Value `json:",omitempty"`
+	PendingWrite    *Mutation  `json:",omitempty"`
+	Absent          bool       `json:",omitempty"`
+	Attempt         string     `json:",omitempty"`
 }
 
 func Group(target, host string) string { return target + "/" + host }
@@ -39,16 +43,22 @@ type Step struct {
 	Item
 	Action, Reason, MemberID string
 	Seen                     pub.View
+	Scope                    string `json:",omitempty"`
+	RRset                    string `json:",omitempty"`
+	GroupToken               string `json:"-"`
+	PolicyDigest             string `json:",omitempty"`
 }
 type Report struct {
-	Steps  []Step
-	Issues []string
+	Recovered map[string]Item `json:"-"`
+	Steps     []Step
+	Issues    []string
 }
 type Association struct {
 	Source string
 	p.Ref
 }
 type Input struct {
+	Scopes          map[string]string
 	Platform        Platform
 	Claims          []Claim
 	Inventory       map[string]Item
@@ -90,11 +100,14 @@ func disagreement(a, b Intent) string {
 }
 func Build(in Input) Report {
 	var report Report
+	recoverMarkers(&in, &report)
 	expected := map[string]Item{}
 	held := map[string]string{}
+	blocked := map[string]string{}
 	waitingGroups := map[string]string{}
 	groups := map[string]Intent{}
 	currentPolicies := map[Association]string{}
+	dnsAuthority := map[Association]Reference{}
 	conflict := map[string]string{}
 	claims := slices.Clone(in.Claims)
 	slices.SortFunc(claims, func(a, b Claim) int {
@@ -144,10 +157,18 @@ func Build(in Input) Report {
 		pending := in.PendingBackends[association]
 		var intents []Intent
 		if pending == "" {
-			intents, e = in.Platform.Resolve(c, name)
+			intents, e = in.Platform.resolve(c, name, func(target string, err error) {
+				// Missing intents for an invalid DNS owner are not withdrawals.
+				// Hold all records for that owner, including other references.
+				blocked[Group(target, c.Host)] = err.Error()
+				report.Issues = append(report.Issues, fmt.Sprintf("%s %s %s target %s: %v", c.Source, c.Object, c.Host, target, err))
+			})
 			if e != nil {
 				hold(c, e.Error(), false)
 				continue
+			}
+			if !in.Waiting[association] {
+				dnsAuthority[association] = in.Platform.dnsReference(c, name)
 			}
 		}
 		if owner == c.Source {
@@ -189,9 +210,18 @@ func Build(in Input) Report {
 	}
 	for k, v := range groups {
 		slices.SortFunc(v.Refs, func(a, b Reference) int { return strings.Compare(fmt.Sprint(a), fmt.Sprint(b)) })
+		var slots []int
+		if in.Platform.Targets[v.Target].Type == "rfc2136" {
+			slots = markerSlots(in, v)
+		}
 		for pos := range v.Values {
 			i := Item{Intent: v, Slot: pos, Want: &v.Values[pos]}
+			if slots != nil {
+				i.Slot = slots[pos]
+			}
 			old := in.Inventory[i.Key()]
+			i.Confirmed, i.PendingWrite, i.Absent = old.Confirmed, old.PendingWrite, old.Absent
+			i.Attempt = old.Attempt
 			i.RemoteID, i.Proof = old.RemoteID, old.Proof
 			i.Last = old.Last
 			i.Observed, i.ObservedAt = old.Observed, old.ObservedAt
@@ -276,7 +306,6 @@ func Build(in Input) Report {
 		}
 		desiredKinds[name] = k
 	}
-	blocked := map[string]string{}
 	for k, i := range expected {
 		g := Group(i.Target, i.Host)
 		if why := held[k]; why != "" {
@@ -298,7 +327,43 @@ func Build(in Input) Report {
 		i := expected[k]
 		g := Group(i.Target, i.Host)
 		view, ok := in.Views[g]
+		markers := in.Platform.Targets[i.Target].Type == "rfc2136"
+		// An authorized policy switch can leave a manual update or withdrawal
+		// queued. Preserve its cleanup authority even if no write takes place.
+		// Refresh only existing associations, leaving the confirmed data and
+		// pending operation (including its original authorization) untouched.
+		if previous, tracked := in.Inventory[k]; markers && tracked && blocked[g] == "" && waitingGroups[g] == "" {
+			refs := slices.Clone(previous.Refs)
+			for n, ref := range refs {
+				a := Association{ref.Source, p.Ref{Object: ref.Object, Parent: ref.Parent, Host: i.Host}}
+				if current, valid := dnsAuthority[a]; valid && current.Entrance(i.Host) == ref.Entrance(i.Host) {
+					refs[n] = current
+				}
+			}
+			if !slices.Equal(previous.Refs, refs) {
+				if i.Want == nil && slices.Equal(i.Refs, previous.Refs) {
+					i.Refs = refs
+				}
+				previous.Refs = refs
+				if report.Recovered == nil {
+					report.Recovered = map[string]Item{}
+				}
+				report.Recovered[k] = previous
+			}
+		}
 		s := Step{Item: i, Seen: view}
+		if markers {
+			s.Scope = in.Scopes[i.Target]
+			options := map[string]Options{}
+			for _, ref := range i.Refs {
+				options[ref.Policy] = Merge(in.Platform.Targets[i.Target].Defaults, in.Platform.Policies[ref.Policy].Targets[i.Target])
+			}
+			raw, err := json.Marshal(options)
+			if err != nil {
+				blocked[g] = "cannot encode DNS policy: " + err.Error()
+			}
+			s.PolicyDigest = fmt.Sprintf("%x", sha256.Sum256(raw))
+		}
 		switch {
 		case in.Errors[g] != "":
 			s.Action, s.Reason = "wait", in.Errors[g]
@@ -310,6 +375,8 @@ func Build(in Input) Report {
 			s.Action, s.Reason = "wait", waitingGroups[g]
 		case view.Conflict != "":
 			s.Action, s.Reason = "conflict", view.Conflict
+		case markers:
+			classifyMarker(&s, known, g)
 		default:
 			classify(&s, known, g)
 		}
@@ -325,6 +392,8 @@ func Build(in Input) Report {
 			report.Steps = append(report.Steps, s)
 		}
 	}
+	protectMarkers(&report, in.Platform)
+	planTTL(&report, in.Platform)
 	slices.Sort(report.Issues)
 	return report
 }

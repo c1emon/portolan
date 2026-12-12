@@ -38,6 +38,12 @@ func output(r plan.Report) Output {
 	o := Output{r, map[string]string{}}
 	for _, s := range r.Steps {
 		key := s.Key()
+		if s.RRset != "" {
+			key = s.RRset
+		}
+		if s.Scope != "" && !dependencies(s, r) {
+			continue
+		}
 		if s.Action == "adopt" && s.MemberID != "" && s.Want != nil {
 			key += "/adopt/" + s.MemberID
 		} else if !executable(s.Action) || !dependencies(s, r) {

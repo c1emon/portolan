@@ -22,11 +22,12 @@ import (
 	"github.com/c1emon/portolan/internal/publisher/caddy"
 	"github.com/c1emon/portolan/internal/publisher/cloudflare"
 	"github.com/c1emon/portolan/internal/publisher/oxidns"
+	"github.com/c1emon/portolan/internal/publisher/rfc2136"
 )
 
 type Connection struct {
 	URL, CredentialRef, Username, Server, Identity, Listen, ZoneID, File, Resolver, Probe, IdentityName string
-	LocalResolver                                                                                       string
+	LocalResolver, KeyName                                                                              string
 	Insert                                                                                              *int
 	ManualZones, ManualHosts, ManualAliases                                                             []string
 }
@@ -174,12 +175,15 @@ func (c Controller) Adapters() (map[string]pub.Adapter, error) {
 		if !ok {
 			return nil, fmt.Errorf("missing connection %s", id)
 		}
+		if v.KeyName != "" && t.Type != "rfc2136" {
+			return nil, fmt.Errorf("connection %s: keyName requires an RFC 2136 target", id)
+		}
 		token := ""
 		var e error
 		if v.CredentialRef != "" {
 			token, e = Secret(v.CredentialRef)
 			if e != nil {
-				return nil, e
+				return nil, fmt.Errorf("connection %s: %w", id, e)
 			}
 		}
 		switch t.Type {
@@ -200,6 +204,16 @@ func (c Controller) Adapters() (map[string]pub.Adapter, error) {
 				return nil, fmt.Errorf("invalid Cloudflare zone or credential")
 			}
 			out[id] = cloudflare.New(token, v.ZoneID, t.Zone)
+		case "rfc2136":
+			allowed := Connection{Server: v.Server, KeyName: v.KeyName, Identity: v.Identity, CredentialRef: v.CredentialRef}
+			if !reflect.DeepEqual(v, allowed) || strings.TrimSpace(t.View) == "" || t.Port != 0 {
+				return nil, fmt.Errorf("connection %s: RFC 2136 requires a view and only server, keyName, identity and credentialRef", id)
+			}
+			a, err := rfc2136.New(v.Server, t.Zone, v.KeyName, v.Identity, token)
+			if err != nil {
+				return nil, fmt.Errorf("connection %s: %w", id, err)
+			}
+			out[id] = a
 		case "oxidns":
 			if v.Username != "" && token == "" || !SafeURL(v.URL) || !p.Host(v.Probe) || !p.Host(v.IdentityName) || v.Identity == "" || v.File == "" || v.IdentityName == v.Probe || t.View == "" {
 				return nil, fmt.Errorf("invalid OxiDNS connection")

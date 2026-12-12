@@ -53,3 +53,10 @@ type Adapter interface {
 type AdoptionVerifier interface {
 	ConfirmAdoption(context.Context, Change) error
 }
+
+// MarkerAdapter adopts a selected manual member by conditionally adding
+// ownership evidence. The resulting member ID is the supplied Proof.
+type MarkerAdapter interface {
+	Adapter
+	Adopt(context.Context, Change) Result
+}

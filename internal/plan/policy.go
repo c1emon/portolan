@@ -2,6 +2,7 @@ package plan
 
 import (
 	"fmt"
+	"math"
 	"net"
 	"net/netip"
 	"slices"
@@ -10,6 +11,7 @@ import (
 
 	p "github.com/c1emon/portolan/internal/publication"
 	pub "github.com/c1emon/portolan/internal/publisher"
+	"github.com/c1emon/portolan/internal/publisher/rfc2136"
 )
 
 type Record struct {
@@ -46,13 +48,27 @@ type Platform struct {
 	Bindings       []Binding
 }
 type Claim struct {
-	Source string
+	Source        string
+	BackendObject string
 	p.Declaration
 }
-type Reference struct{ Source, Object, Parent, Policy, Gateway, Listener, EntranceID, Path string }
+type Reference struct {
+	Source, Object, Parent, Policy, Gateway, Listener, EntranceID, Path string
+	Backend, BackendObject                                              string        `json:",omitempty"`
+	BackendOwner                                                        BackendSource `json:",omitzero"`
+}
 
 func (c Claim) Reference(policy string) Reference {
 	return Reference{Source: c.Source, Object: c.Object, Parent: c.Parent, Policy: policy, Gateway: c.Gateway, Listener: c.Listener, EntranceID: c.EntranceID, Path: c.Path}
+}
+
+func (f Platform) dnsReference(c Claim, policy string) Reference {
+	ref := c.Reference(policy)
+	if c.Backend != "" {
+		ref.Backend, ref.BackendObject = c.Backend, c.BackendObject
+		ref.BackendOwner = f.BackendSources[c.Backend]
+	}
+	return ref
 }
 
 type Intent struct {
@@ -145,6 +161,9 @@ func values(t Target, o Options, backends []string) ([]pub.Value, error) {
 	if o.TTL != nil {
 		ttl = *o.TTL
 	}
+	if t.Type == "rfc2136" && (ttl < 1 || ttl > math.MaxInt32) {
+		return nil, fmt.Errorf("RFC 2136 TTL must be between 1 and 2147483647")
+	}
 	proxy := o.Proxied != nil && *o.Proxied
 	if ttl < 1 || t.Type == "cloudflare" && (ttl != 1 && (ttl < 60 || ttl > 86400) || proxy && ttl != 1) || t.Type != "cloudflare" && o.Proxied != nil {
 		return nil, fmt.Errorf("invalid TTL or proxy setting")
@@ -167,7 +186,7 @@ func values(t Target, o Options, backends []string) ([]pub.Value, error) {
 	var out []pub.Value
 	for _, v := range ips {
 		ip, e := netip.ParseAddr(v)
-		if e != nil || ip.Zone() != "" {
+		if e != nil || ip.Zone() != "" || t.Type == "rfc2136" && ip.Is4In6() {
 			return nil, fmt.Errorf("invalid address")
 		}
 		typ := "AAAA"
@@ -249,6 +268,40 @@ func (f Platform) Validate(caps map[string][]string) error {
 	return nil
 }
 func (f Platform) Resolve(c Claim, name string) ([]Intent, error) {
+	// Ownership transfer requires every destination target to be valid.
+	return f.resolve(c, name, nil)
+}
+
+func targetGroups(c Claim, t Target, o Options) (map[string][]pub.Value, error) {
+	if t.Type != "caddy" && c.Host != t.Zone && !strings.HasSuffix(c.Host, "."+t.Zone) {
+		return nil, fmt.Errorf("name outside target zone")
+	}
+	if t.Type == "rfc2136" {
+		if err := rfc2136.ValidateHost(c.Host, t.Zone); err != nil {
+			return nil, err
+		}
+	}
+	if t.Type == "caddy" && c.Port != 0 {
+		t.Port = c.Port
+	}
+	vs, err := values(t, o, c.Addresses)
+	if err != nil {
+		return nil, err
+	}
+	groups := map[string][]pub.Value{}
+	for _, v := range vs {
+		if t.Type == "rfc2136" && c.Host == t.Zone && v.Type == "CNAME" {
+			return nil, fmt.Errorf("RFC 2136 zone apex cannot be a CNAME")
+		}
+		if v.Type == "CNAME" && v.Data == c.Host {
+			return nil, fmt.Errorf("CNAME points to itself")
+		}
+		groups[v.Type] = append(groups[v.Type], v)
+	}
+	return groups, nil
+}
+
+func (f Platform) resolve(c Claim, name string, holdDNS func(string, error)) ([]Intent, error) {
 	pol := f.Policies[name]
 	if pol.Retired {
 		return nil, nil
@@ -256,26 +309,21 @@ func (f Platform) Resolve(c Claim, name string) ([]Intent, error) {
 	var out []Intent
 	for id, over := range pol.Targets {
 		t := f.Targets[id]
-		if t.Type != "caddy" && c.Host != t.Zone && !strings.HasSuffix(c.Host, "."+t.Zone) {
-			return nil, fmt.Errorf("name outside target zone")
-		}
 		o := Merge(t.Defaults, over)
-		if t.Type == "caddy" && c.Port != 0 {
-			t.Port = c.Port
-		}
-		vs, e := values(t, o, c.Addresses)
-		if e != nil {
-			return nil, e
-		}
-		groups := map[string][]pub.Value{}
-		for _, v := range vs {
-			if v.Type == "CNAME" && v.Data == c.Host {
-				return nil, fmt.Errorf("CNAME points to itself")
+		groups, err := targetGroups(c, t, o)
+		if err != nil {
+			if t.Type == "rfc2136" && holdDNS != nil {
+				holdDNS(id, err)
+				continue
 			}
-			groups[v.Type] = append(groups[v.Type], v)
+			return nil, err
+		}
+		ref := c.Reference(name)
+		if t.Type == "rfc2136" {
+			ref = f.dnsReference(c, name)
 		}
 		for typ, set := range groups {
-			out = append(out, Intent{Target: id, Host: c.Host, Type: typ, Mode: pol.Mode, DependsOn: o.DependsOn, Zone: t.Zone, View: t.View, Values: set, Refs: []Reference{c.Reference(name)}})
+			out = append(out, Intent{Target: id, Host: c.Host, Type: typ, Mode: pol.Mode, DependsOn: o.DependsOn, Zone: t.Zone, View: t.View, Values: set, Refs: []Reference{ref}})
 		}
 	}
 	return out, nil

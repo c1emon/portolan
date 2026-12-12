@@ -1,6 +1,6 @@
 # Portolan
 
-Publish a service hostname to a Caddy TLS ingress, Cloudflare public DNS, and an OxiDNS internal view from a Kubernetes HTTPRoute, a local YAML file, or a Nacos configuration item.
+Publish a service hostname to a Caddy TLS ingress, Cloudflare public DNS, an OxiDNS internal view, or an RFC 2136 authoritative DNS zone from a Kubernetes HTTPRoute, a local YAML file, or a Nacos configuration item.
 
 ## Why use it?
 
@@ -79,6 +79,16 @@ With `PORTOLAN_ADMIN_TOKEN` set in the management terminal, inspect the plan. It
 export PORTOLAN_URL=http://127.0.0.1:9080
 ./portolan plan
 ```
+
+### RFC 2136 DNS target
+
+The [manual example](examples/rfc2136/README.md) publishes a dual-stack service and an alias. Configure one authoritative IN zone per target. Pre-create a unique read-only `_portolan-id.<zone>` TXT record for each view. Grant the HMAC-SHA256 TSIG key updates to the selected business names and types and to their TXT markers under `_portolan.<zone>`. Keep other TXT records read-only. Use a protected network. TSIG authenticates DNS over TCP without encrypting it.
+
+- Choose backend or platform addresses, or a CNAME below the zone apex. Set TTL to 1–2147483647 seconds (default 60). Omit `proxied`. Each RRset shares one TTL, so changing it requires all members to be managed. Review the entire group before running `portolan apply <confirmation>` once.
+- Use `portolan adopt <confirmation>` to attach a marker to a selected manual member. A matching address alone gives no ownership. Review the next plan separately for business changes.
+- To replace addresses with a CNAME, withdraw the addresses first and verify that the owner is empty, including other record types. Plan for an outage between steps. For retirement, keep the old connection, key and database until pending writes are resolved and all managed records have been withdrawn.
+
+Verification covers only authoritative readback on the configured writer. It does not check replicas or client caches. The tested Technitium conditional forwarder lacks authoritative evidence. See the [interoperability results](docs/rfc2136-acceptance.md) and [ownership and recovery rules](docs/publisher-contract.md#rfc-2136-权威区域).
 
 ### Container image
 
