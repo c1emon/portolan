@@ -4,7 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
-
+	"reflect"
 	"time"
 
 	"github.com/c1emon/portolan/internal/plan"
@@ -14,7 +14,7 @@ import (
 // Called with mu held. No reservation exists while preparing a write.
 // Re-plan after blocking preflight so both dependencies and the selected
 // target must still match the original approval.
-func (c *Engine) prepare(ctx context.Context, s plan.Step, change pub.Change) (func() pub.Result, pub.Result) {
+func (c *Engine) prepare(ctx context.Context, s plan.Step, planBefore plan.Report, change pub.Change) (func() pub.Result, pub.Result) {
 retry:
 	generation := c.configRevision
 	a := c.adapters[s.Target]
@@ -45,7 +45,12 @@ retry:
 	if generation != c.configRevision {
 		invalidate(ctx, s.Target, "")
 	}
-	invalidate(ctx, s.DependsOn, "")
+	// A retiring member may have a different entrance from its replacements.
+	for _, member := range planBefore.Steps {
+		if member.Host == s.Host && member.Target == s.Target && member.DependsOn != "" {
+			invalidate(ctx, member.DependsOn, "")
+		}
+	}
 	r := c.calculate(ctx)
 	if !c.allowed(ctx) {
 		return nil, pub.Result{Status: pub.Conflict, Reason: "authorization revoked"}
@@ -76,13 +81,9 @@ func (c *Engine) execute(ctx context.Context, s plan.Step, r plan.Report) (pub.R
 		i.Proof = rand.Text()
 		i.RemoteID = ""
 	}
-	send, result := c.prepare(ctx, s, pub.Change{Host: i.Host, ID: s.MemberID, Proof: i.Proof, Before: s.Seen, Want: i.Want})
+	send, release, result := c.ready(ctx, s, r, pub.Change{Host: i.Host, ID: s.MemberID, Proof: i.Proof, Before: s.Seen, Want: i.Want})
 	if send == nil {
 		return result, nil
-	}
-	release := c.reserve(ctx, s)
-	if release == nil {
-		return pub.Result{Status: pub.Rejected, Reason: "not dispatched"}, nil
 	}
 	defer release()
 	if s.Action == "delete" {
@@ -151,14 +152,26 @@ func (c *Engine) execute(ctx context.Context, s plan.Step, r plan.Report) (pub.R
 
 // Settle the exact dispatched operation, independently of the next plan.
 func (m *monitor) readback(ctx context.Context, a pub.Adapter, expected string, i *plan.Item, result pub.Result) pub.Result {
-	ctx = newRound(ctx)
-	o := m.observe(ctx, i.Target, a)
-	scope, err := o.scope, o.err
-	if err != nil || scope != expected {
+	// Never join a probe started before dispatch, including a reload GET.
+	var view pub.View
+	var scope string
+	var err error
+	if b, ok := a.(pub.Snapshotter); ok {
+		var lookup func(string) (pub.View, error)
+		scope, lookup, err = b.Snapshot(ctx)
+		if err == nil && scope == expected {
+			view, err = lookup(i.Host)
+		}
+	} else {
+		scope, err = a.Scope(ctx)
+		if err == nil && scope == expected {
+			view, err = a.Read(ctx, i.Host)
+		}
+	}
+	if scope != expected {
 		result.Reason = "readback identity unavailable"
 		return result
 	}
-	view, err := o.get(i.Host)
 	if err != nil || view.Pending {
 		result.Reason = "readback pending"
 		return result
@@ -224,23 +237,62 @@ func (c *Engine) dispatch(ctx context.Context, s plan.Step, send func() pub.Resu
 	return classified(result)
 }
 
-// Older observers may have left mu before the busy flag was published.
-// Drain them before saving the attempt. Never wait on the scope under mu.
-func (c *Engine) reserve(ctx context.Context, s plan.Step) func() {
-	gate := c.health.gate(c.state.Scopes[s.Target])
-	if !gate.TryLock() {
-		revision := c.revision
-		c.mu.Unlock()
-		gate.Lock()
-		c.mu.Lock()
-		if revision != c.revision {
+// Drain earlier readers outside mu. If we had to wait, repeat the checks
+// against current inputs. An unrelated revision alone cannot revoke a step.
+func (c *Engine) ready(ctx context.Context, s plan.Step, r plan.Report, ch pub.Change) (func() pub.Result, func(), pub.Result) {
+	for c.allowed(ctx) && c.storageErr == nil {
+		send, result := c.prepare(ctx, s, r, ch)
+		if send == nil {
+			return nil, nil, result
+		}
+		gate := c.health.gate(c.state.Scopes[s.Target])
+		if !gate.TryLock() {
+			c.mu.Unlock()
+			gate.Lock()
 			gate.Unlock()
-			return nil
+			c.mu.Lock()
+			invalidate(ctx, s.Target, "")
+			if !stillSelected(c.calculate(ctx), s) {
+				break
+			}
+			continue
+		}
+		// Cloudflare has no conditional mutation. Re-read the entire name
+		// after all identity and dependency I/O, immediately before committing.
+		if c.platform.Targets[s.Target].Type == "cloudflare" {
+			a, rev := c.adapters[s.Target], c.revision
+			c.mu.Unlock()
+			v, err := a.Read(ctx, s.Host)
+			c.mu.Lock()
+			if err != nil {
+				gate.Unlock()
+				return nil, nil, pub.Result{Status: pub.Rejected, Recovery: pub.Retry, Reason: "preflight unavailable"}
+			}
+			if !reflect.DeepEqual(v, s.Seen) {
+				gate.Unlock()
+				return nil, nil, pub.Result{Status: pub.Conflict, Reason: "observation changed"}
+			}
+			if rev != c.revision {
+				gate.Unlock()
+				if !stillSelected(c.calculate(ctx), s) {
+					break
+				}
+				continue
+			}
+		}
+		if c.allowed(ctx) && c.storageErr == nil {
+			return send, gate.Unlock, pub.Result{}
+		}
+		gate.Unlock()
+	}
+	return nil, nil, pub.Result{Status: pub.Rejected, Reason: "not dispatched"}
+}
+
+func stillSelected(r plan.Report, s plan.Step) bool {
+	for _, now := range r.Steps {
+		if now.Key() == s.Key() && now.Action == s.Action && dependencies(now, r) && Confirmation(now) == Confirmation(s) {
+			return true
 		}
 	}
-	if !c.allowed(ctx) || c.storageErr != nil {
-		gate.Unlock()
-		return nil
-	}
-	return gate.Unlock
+	return false
 }

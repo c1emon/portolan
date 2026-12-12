@@ -181,13 +181,9 @@ func (c *Engine) mutateDNS(ctx context.Context, s plan.Step, r plan.Report) (pub
 	i := pending[s.Key()]
 	approved[i.Proof] = i.PendingWrite.After
 	change := pub.Change{Host: i.Host, ID: s.MemberID, Proof: i.Proof, Before: s.Seen, Want: i.PendingWrite.After, Approved: approved}
-	send, result := c.prepare(ctx, s, change)
+	send, release, result := c.ready(ctx, s, r, change)
 	if send == nil {
 		return result, nil
-	}
-	release := c.reserve(ctx, s)
-	if release == nil {
-		return pub.Result{Status: pub.Rejected, Reason: "not dispatched"}, nil
 	}
 	defer release()
 	maps.Copy(c.state.Inventory, pending)

@@ -76,3 +76,27 @@ func TestQueuedPrincipalRechecked(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+type snapshotTarget struct {
+	localTarget
+	calls int
+}
+
+func (a *snapshotTarget) Snapshot(context.Context) (string, func(string) (pub.View, error), error) {
+	a.calls++
+	return "zone", func(string) (pub.View, error) {
+		return pub.View{Members: []pub.Member{{ID: "new", Proof: "mine", Value: pub.Value{Type: "SNI"}}}}, nil
+	}, nil
+}
+func TestReadbackNeverJoinsPriorProbe(t *testing.T) {
+	m := newMonitor()
+	a := new(snapshotTarget)
+	old := &probe{scope: "zone", done: make(chan struct{}), lookup: func(string) (pub.View, error) { return pub.View{}, nil }}
+	close(old.done)
+	m.probes[keyFor("edge", "", "identity", a)] = old
+	i := plan.Item{Intent: plan.Intent{Target: "edge"}, Proof: "mine", Want: &pub.Value{Type: "SNI"}}
+	got := m.readback(t.Context(), a, "zone", &i, pub.Result{Status: pub.Written})
+	if a.calls != 1 || got.Status != pub.Verified {
+		t.Fatal(got.Status, a.calls)
+	}
+}
