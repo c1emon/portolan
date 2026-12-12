@@ -125,7 +125,7 @@ func (a *Adapter) Prepare(ctx context.Context, c p.Change, adopt bool) (func() p
 		if e != nil {
 			var api *cf.Error
 			if errors.As(e, &api) && api.StatusCode >= 400 && api.StatusCode < 500 {
-				return p.Result{Status: p.Rejected, Recovery: p.HTTPRecovery(api.StatusCode), Reason: fmt.Sprintf("Cloudflare HTTP %d", api.StatusCode)}
+				return p.Result{Status: p.Rejected, Recovery: p.HTTPRecovery(api.StatusCode), Code: api.StatusCode, Reason: fmt.Sprintf("Cloudflare HTTP %d", api.StatusCode)}
 			}
 			return p.Result{Status: p.Unknown, Reason: "Cloudflare response unavailable"}
 		}

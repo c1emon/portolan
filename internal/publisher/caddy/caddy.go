@@ -214,7 +214,7 @@ func (a *Adapter) Prepare(ctx context.Context, c p.Change, adopt bool) (func() p
 		}
 		defer res.Body.Close()
 		if res.StatusCode/100 != 2 {
-			return p.Result{Status: p.Rejected, Recovery: p.HTTPRecovery(res.StatusCode), Reason: fmt.Sprintf("Caddy HTTP %d", res.StatusCode)}
+			return p.Result{Status: p.Rejected, Recovery: p.HTTPRecovery(res.StatusCode), Code: res.StatusCode, Reason: fmt.Sprintf("Caddy HTTP %d", res.StatusCode)}
 		}
 		return p.Result{Status: p.Written, ID: id}
 	}, p.Result{}

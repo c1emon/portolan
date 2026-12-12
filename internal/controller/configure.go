@@ -55,6 +55,7 @@ func (c *Engine) configure(ctx context.Context, f plan.Platform, ad map[string]p
 			return nil, fmt.Errorf("target %q belongs to the removed oxidns publisher; use a new ID", id)
 		}
 	}
+	expected := maps.Clone(c.state.Scopes)
 	c.mu.Unlock()
 	if !starting {
 		for id, a := range ad {
@@ -70,7 +71,10 @@ func (c *Engine) configure(ctx context.Context, f plan.Platform, ad map[string]p
 	var offline []string
 	for id, a := range ad {
 		target := f.Targets[id]
-		p := c.health.identity(ctx, id, a)
+		p := c.health.identity(ctx, id, a, expected[id])
+		if p.err == errScopeChanged {
+			return nil, fmt.Errorf("target %s changed scope", id)
+		}
 		scope, err := p.scope, p.err
 		if err != nil || scope == "" {
 			if !starting {
@@ -159,8 +163,9 @@ func (c *Engine) configure(ctx context.Context, f plan.Platform, ad map[string]p
 	next = evolve(next, f)
 	for k, item := range next.Inventory {
 		id := item.Target
-		if item.Last.Recovery == pub.Permission && c.connections[id] != nil && active[id] != nil && keyFor(id, "", "", c.connections[id]) != keyFor(id, "", "", active[id]) {
+		if (item.Last.Recovery == pub.Permission || item.Last.ReviewInput != "") && c.connections[id] != nil && active[id] != nil && keyFor(id, "", "", c.connections[id]) != keyFor(id, "", "", active[id]) {
 			item.Last.Recovery = ""
+			item.Last.ReviewInput = ""
 			next.Inventory[k] = item
 		}
 	}

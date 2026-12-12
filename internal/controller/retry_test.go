@@ -37,20 +37,20 @@ func TestSharedBackoff(t *testing.T) {
 	defer log.SetOutput(prev)
 	for j, delay := range []int{5, 10, 20, 40, 60, 60} {
 		for range 4 {
-			m.identity(t.Context(), "edge", a)
-			m.observe(newRound(t.Context()), "edge", a)
+			m.identity(t.Context(), "edge", a, "zone")
+			m.observe(newRound(t.Context()), "edge", a, "zone")
 		}
 		if a.calls != j+1 {
 			t.Fatal(a.calls)
 		}
 		now = now.Add(time.Duration(delay)*time.Second - time.Nanosecond)
-		if m.identity(t.Context(), "edge", a).err != errBackoff {
+		if m.identity(t.Context(), "edge", a, "zone").err != errBackoff {
 			t.Fatal("early retry")
 		}
 		now = now.Add(time.Nanosecond)
 	}
 	a.online = true
-	if m.identity(t.Context(), "edge", a).err != nil || len(m.faults) != 0 {
+	if m.identity(t.Context(), "edge", a, "zone").err != nil || len(m.faults) != 0 {
 		t.Fatal("recovery")
 	}
 	if strings.Contains(logs.String(), "sensitive") || !strings.Contains(logs.String(), "recovered after=6") || strings.Count(logs.String(), "status=") != 3 {
@@ -60,7 +60,7 @@ func TestSharedBackoff(t *testing.T) {
 	m.record(k, pub.Rejected, pub.Permission)
 	m.record(k, pub.Rejected, pub.Permission)
 	m.record(k, pub.Unknown, pub.Reobserve)
-	m.identity(t.Context(), "edge", a)
+	m.identity(t.Context(), "edge", a, "zone")
 	if m.faults[k].Count != 3 || strings.Count(logs.String(), "stage=write") != 2 {
 		t.Fatal("object failure lost")
 	}
@@ -86,5 +86,29 @@ func TestTransientWriteGate(t *testing.T) {
 	}
 	if pub.HTTPRecovery(429) != pub.Retry || pub.HTTPRecovery(403) != pub.Permission {
 		t.Fatal("HTTP classification")
+	}
+}
+
+func TestUnexpectedScopeAndReasonChange(t *testing.T) {
+	m := newMonitor()
+	a := &probeTarget{online: true}
+	for range 3 {
+		if m.identity(t.Context(), "edge", a, "different").err == nil {
+			t.Fatal("unexpected scope accepted")
+		}
+	}
+	if a.calls != 1 {
+		t.Fatal("scope mismatch not throttled")
+	}
+	var logs bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&logs)
+	defer log.SetOutput(prev)
+	k := keyFor("edge", "test", "write", a)
+	for _, code := range []int{0, 429, 429} {
+		m.recordResult(k, pub.Result{Status: pub.Rejected, Recovery: pub.Retry, Code: code, Reason: "private"})
+	}
+	if strings.Count(logs.String(), "stage=write") != 2 || !strings.Contains(logs.String(), "code=429") || strings.Contains(logs.String(), "private") {
+		t.Fatal("cause transition")
 	}
 }

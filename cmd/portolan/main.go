@@ -361,7 +361,7 @@ func serve(ctx context.Context, path string) error {
 				cfg = next
 			}
 		}
-		if len(offline) > 0 && reflect.DeepEqual(cfg, next) && eng.RetryDue(offline) {
+		if len(offline) > 0 && eng.RetryDue(offline) {
 			remaining, err := configure(cfg, true)
 			if err != nil {
 				log.Print(err)

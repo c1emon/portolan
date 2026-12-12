@@ -31,7 +31,7 @@ retry:
 	gate.RLock()
 	send, result := preflight.Prepare(ctx, change, s.Action == "adopt")
 	if _, shared := a.(pub.Snapshotter); !shared && send != nil {
-		p := c.health.identity(ctx, s.Target, a)
+		p := c.health.identity(ctx, s.Target, a, expected)
 		if p.err != nil || p.scope != expected {
 			send = nil
 			result = pub.Result{Status: pub.Rejected, Recovery: pub.Retry, Reason: "identity unavailable"}
@@ -70,6 +70,7 @@ retry:
 func (c *Engine) execute(ctx context.Context, s plan.Step, r plan.Report) (pub.Result, error) {
 	k := s.Key()
 	if s.Action == "forget" {
+		c.outcome(s, pub.Result{Status: pub.Verified})
 		delete(c.state.Inventory, k)
 		return pub.Result{Status: pub.Verified}, c.save()
 	}
@@ -220,6 +221,7 @@ func (e executionError) Error() string {
 // outcome against the durable attempt before releasing mu.
 func (c *Engine) dispatch(ctx context.Context, s plan.Step, send func() pub.Result) pub.Result {
 	scope := c.state.Scopes[s.Target]
+	key := c.writeKey(s)
 	if c.beforeSend != nil {
 		c.beforeSend()
 	}
@@ -234,6 +236,16 @@ func (c *Engine) dispatch(ctx context.Context, s plan.Step, send func() pub.Resu
 	delete(c.busy, scope)
 	c.epoch[s.Target]++
 	c.revision++
+	if key != c.writeKey(s) && (result.Status == pub.Rejected || result.Status == pub.Conflict) {
+		// Keep the old operation receipt without charging the new connection.
+		c.health.recordResult(key, classified(result))
+		result.Recovery = pub.Reobserve
+		return result
+	}
+	if result.Recovery == pub.Review {
+		result.ReviewInput = reviewInput(s)
+	}
+	c.outcome(s, result)
 	return classified(result)
 }
 
@@ -243,6 +255,9 @@ func (c *Engine) ready(ctx context.Context, s plan.Step, r plan.Report, ch pub.C
 	for c.allowed(ctx) && c.storageErr == nil {
 		send, result := c.prepare(ctx, s, r, ch)
 		if send == nil {
+			if result.Status == pub.Rejected && c.allowed(ctx) {
+				c.outcome(s, result)
+			}
 			return nil, nil, result
 		}
 		gate := c.health.gate(c.state.Scopes[s.Target])
@@ -266,7 +281,11 @@ func (c *Engine) ready(ctx context.Context, s plan.Step, r plan.Report, ch pub.C
 			c.mu.Lock()
 			if err != nil {
 				gate.Unlock()
-				return nil, nil, pub.Result{Status: pub.Rejected, Recovery: pub.Retry, Reason: "preflight unavailable"}
+				result := pub.Result{Status: pub.Rejected, Recovery: pub.Retry, Reason: "preflight unavailable"}
+				if c.allowed(ctx) && rev == c.revision {
+					c.outcome(s, result)
+				}
+				return nil, nil, result
 			}
 			if !reflect.DeepEqual(v, s.Seen) {
 				gate.Unlock()

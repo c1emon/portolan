@@ -39,9 +39,11 @@ const (
 )
 
 type Result struct {
-	Status     Outcome
-	Recovery   Recovery `json:",omitempty"`
-	ID, Reason string
+	Status      Outcome
+	Recovery    Recovery `json:",omitempty"`
+	ID, Reason  string
+	Code        int    `json:",omitempty"`
+	ReviewInput string `json:",omitempty"`
 }
 type Adapter interface {
 	Scope(context.Context) (string, error)

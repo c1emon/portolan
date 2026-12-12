@@ -44,13 +44,13 @@ func invalidate(ctx context.Context, id, h string) {
 		}
 	}
 }
-func (m *monitor) observe(ctx context.Context, id string, a pub.Adapter) *observations {
+func (m *monitor) observe(ctx context.Context, id string, a pub.Adapter, expected string) *observations {
 	r, _ := ctx.Value(roundKey{}).(*round)
 	if r != nil && r.targets[id] != nil {
 		return r.targets[id]
 	}
 	o := &observations{views: map[string]pub.View{}, errors: map[string]error{}}
-	p := m.identity(ctx, id, a)
+	p := m.identity(ctx, id, a, expected)
 	o.scope, o.err, o.shared = p.scope, p.err, p.lookup != nil
 	o.read = func(h string) (pub.View, error) {
 		k := keyFor(id, h, "read", a)

@@ -144,3 +144,81 @@ func TestIndependentDependencyChain(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+type reviewRetry struct {
+	*markerTarget
+	calls int
+}
+
+func (a *reviewRetry) Prepare(ctx context.Context, ch pub.Change, _ bool) (func() pub.Result, pub.Result) {
+	a.calls++
+	if a.calls == 1 {
+		return nil, pub.Result{Status: pub.Rejected, Recovery: pub.Retry}
+	}
+	return func() pub.Result { return a.Write(ctx, ch) }, pub.Result{}
+}
+func TestTTLBackoffSharedByAllMembers(t *testing.T) {
+	l, a := markerLab(t)
+	d := route()
+	d.Addresses = []string{"192.0.2.1", "192.0.2.2"}
+	l.accept(snap(1, d))
+	l.run()
+	b := &reviewRetry{a, 0}
+	l.ad["internal"] = b
+	ttlPolicy(l, "auto", 120)
+	l.run()
+	l.run()
+	if b.calls != 1 || a.writes != 2 {
+		t.Fatal("second member bypassed group backoff", b.calls, a.writes)
+	}
+}
+
+type reviewLate struct {
+	*target
+	entered, resume chan struct{}
+}
+
+func (a *reviewLate) Write(ctx context.Context, ch pub.Change) pub.Result {
+	close(a.entered)
+	<-a.resume
+	return pub.Result{Status: pub.Rejected, Recovery: pub.Permission}
+}
+func TestLateDenialDoesNotBlockNewCredential(t *testing.T) {
+	l := setup(t)
+	a := &reviewLate{l.targets["edge"], make(chan struct{}), make(chan struct{})}
+	l.ad["edge"] = a
+	l.policy(edgeOnly)
+	l.accept(snap(1, route()))
+	done := make(chan error, 1)
+	go func() { _, err := l.engine.Run(l.ctx, ""); done <- err }()
+	<-a.entered
+	l.ad["edge"] = a.target
+	l.configure()
+	close(a.resume)
+	<-done
+	l.run()
+	if a.writes != 1 || l.step("edge", "SNI").Last.Recovery == pub.Permission {
+		t.Fatal("new credential blocked")
+	}
+}
+func TestReviewHoldsUnchangedInput(t *testing.T) {
+	l := setup(t)
+	l.policy(edgeOnly)
+	l.accept(snap(1, route()))
+	a := l.targets["edge"]
+	a.fail = true
+	for range 5 {
+		l.run()
+	}
+	if a.writes != 1 {
+		t.Fatalf("replayed review %d times", a.writes)
+	}
+	a.fail = false
+	d := route()
+	d.Addresses = []string{"192.0.2.42"}
+	l.accept(snap(2, d))
+	l.run()
+	if a.writes != 2 {
+		t.Fatal("new input not retried")
+	}
+}

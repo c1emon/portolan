@@ -32,7 +32,10 @@ type fault struct {
 	Next, Logged time.Time
 	Status       pub.Outcome
 	Recovery     pub.Recovery
+	Code         int
+	ReviewInput  string
 }
+type resolveKey struct{}
 type probe struct {
 	done   chan struct{}
 	scope  string
@@ -63,6 +66,10 @@ func (m *monitor) blocked(k faultKey) bool {
 	return m.now().Before(m.faults[k].Next)
 }
 func (m *monitor) record(k faultKey, status pub.Outcome, recovery pub.Recovery) {
+	m.recordResult(k, pub.Result{Status: status, Recovery: recovery})
+}
+func (m *monitor) recordResult(k faultKey, r pub.Result) {
+	status, recovery := r.Status, r.Recovery
 	m.Lock()
 	defer m.Unlock()
 	now := m.now().UTC()
@@ -82,7 +89,9 @@ func (m *monitor) record(k faultKey, status pub.Outcome, recovery pub.Recovery) 
 		}
 		return
 	}
-	changed := f.Status != status || f.Recovery != recovery
+	changed := f.Status != status || f.Recovery != recovery || f.Code != r.Code
+	f.Code = r.Code
+	f.ReviewInput = r.ReviewInput
 	f.Count++
 	f.Status = status
 	f.Recovery = recovery
@@ -92,20 +101,22 @@ func (m *monitor) record(k faultKey, status pub.Outcome, recovery pub.Recovery) 
 		f.Next = time.Time{}
 	}
 	if changed || now.Sub(f.Logged) >= time.Minute {
-		log.Printf("publication target=%s host=%s stage=%s status=%q recovery=%s count=%d", k.target, k.host, k.stage, status, recovery, f.Count)
+		log.Printf("publication target=%s host=%s stage=%s status=%q recovery=%s code=%d count=%d", k.target, k.host, k.stage, status, recovery, r.Code, f.Count)
 		f.Logged = now
 	}
 	m.faults[k] = f
 }
 
+var errScopeChanged = errors.New("physical scope changed")
 var errBackoff = errors.New("target awaiting retry")
 
 // Concurrent reload and reconcile share one identity check. Only failures
 // survive the probe, never successful write authorization.
-func (m *monitor) identity(ctx context.Context, id string, a pub.Adapter) *probe {
+func (m *monitor) identity(ctx context.Context, id string, a pub.Adapter, expected string) *probe {
 	k := keyFor(id, "", "identity", a)
 	m.Lock()
-	if m.now().Before(m.faults[k].Next) {
+	// An explicit administrator resolution requires fresh evidence even during automatic backoff.
+	if m.now().Before(m.faults[k].Next) && ctx.Value(resolveKey{}) != true {
 		m.Unlock()
 		return &probe{err: errBackoff}
 	}
@@ -129,6 +140,9 @@ func (m *monitor) identity(ctx context.Context, id string, a pub.Adapter) *probe
 	if p.err == nil && p.scope == "" {
 		p.err = errors.New("empty scope")
 	}
+	if p.err == nil && expected != "" && p.scope != expected {
+		p.err = errScopeChanged
+	}
 	if ctx.Err() == nil {
 		if p.err != nil {
 			m.record(k, pub.Rejected, pub.Retry)
@@ -144,10 +158,44 @@ func (m *monitor) identity(ctx context.Context, id string, a pub.Adapter) *probe
 }
 
 func (c *Engine) writeKey(s plan.Step) faultKey {
-	return keyFor(s.Target, s.Key(), "write", c.adapters[s.Target])
+	key := s.Key()
+	if s.RRset != "" {
+		key = s.RRset
+	}
+	return keyFor(s.Target, key, "write", c.adapters[s.Target])
 }
 func (c *Engine) paused(s plan.Step) bool {
-	return s.Action != "forget" && (s.Last.Recovery == pub.Permission || c.health.blocked(c.writeKey(s)))
+	if s.Action == "forget" {
+		return false
+	}
+	if s.Last.Recovery == pub.Permission {
+		return true
+	}
+	k := c.writeKey(s)
+	c.health.Lock()
+	fault := c.health.faults[k]
+	waiting := c.health.now().Before(fault.Next)
+	c.health.Unlock()
+	if waiting {
+		return true
+	}
+	if fault.ReviewInput == "" && s.Last.ReviewInput == "" {
+		return false
+	}
+	current := reviewInput(s)
+	return current == fault.ReviewInput || current == s.Last.ReviewInput
+}
+
+// Exclude the random attempt and generated proof. Only a new desired
+// state, grant, observation or connection may clear a rejected input.
+func reviewInput(s plan.Step) string {
+	i := plan.Item{Intent: s.Intent, Action: s.Action, Observed: s.Seen}
+	if s.RRset == "" {
+		i.Slot = s.Slot
+		i.Want = s.Want
+		i.RemoteID = s.MemberID
+	}
+	return s.PolicyDigest + "/" + i.Confirmation()
 }
 func classified(r pub.Result) pub.Result {
 	if r.Recovery == "" {
@@ -162,7 +210,10 @@ func classified(r pub.Result) pub.Result {
 }
 func (c *Engine) outcome(s plan.Step, r pub.Result) {
 	r = classified(r)
-	c.health.record(c.writeKey(s), r.Status, r.Recovery)
+	if r.Recovery == pub.Review && r.Status == pub.Rejected {
+		r.ReviewInput = reviewInput(s)
+	}
+	c.health.recordResult(c.writeKey(s), r)
 	if r.Recovery == pub.Permission || r.Status == pub.Verified && s.Last.Recovery == pub.Permission {
 		k := keyFor(s.Target, s.Host, "permission", c.adapters[s.Target])
 		c.health.Lock()

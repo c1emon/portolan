@@ -288,7 +288,7 @@ func (c *Engine) observeTargets(ctx context.Context, in plan.Input) plan.Report 
 		}
 		gate := c.health.gate(c.state.Scopes[n[0]])
 		gate.RLock()
-		o := c.health.observe(ctx, n[0], a)
+		o := c.health.observe(ctx, n[0], a, c.state.Scopes[n[0]])
 		scope, e := o.scope, o.err
 		if e != nil || scope != c.state.Scopes[n[0]] {
 			gate.RUnlock()
@@ -496,7 +496,7 @@ func (c *Engine) adopt(ctx context.Context, token string, selected *plan.Receipt
 			if err != nil {
 				return err
 			}
-			c.outcome(s, result)
+
 			if result.Status != pub.Verified {
 				return executionError{receipt(s, result)}
 			}
@@ -664,7 +664,7 @@ func (c *Engine) steps(ctx context.Context, confirmation string, attempted map[s
 				c.mu.Unlock()
 				return r, err
 			}
-			c.outcome(s, result)
+
 			if confirmation != "" && Confirmation(s) == confirmation {
 				updated := c.calculate(ctx)
 				updated.Receipt = receipt(s, result)
@@ -711,6 +711,7 @@ func (c *Engine) ResolveUnowned(ctx context.Context, token string) error {
 	return c.resolveUnowned(ctx, token, new(plan.Receipt))
 }
 func (c *Engine) resolveUnowned(ctx context.Context, token string, selected *plan.Receipt) error {
+	ctx = context.WithValue(ctx, resolveKey{}, true)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	r := c.calculate(ctx)
