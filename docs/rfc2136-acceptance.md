@@ -13,6 +13,20 @@
 
 Adapter 的 Scope 核实主区 SOA 和身份成功。用同一密钥分别尝试向身份名称、`web.apps.primary.test` 增加 TXT，两次都收到验签通过的 REFUSED。再将允许的 `denied.apps.primary.test` A 和上述每一种越权 TXT 合在同一 UPDATE 里，两次仍返回 REFUSED。权威回读确认 `denied.apps.primary.test` 仍为 NXDOMAIN，身份及业务 TXT 原值分别为 `lab-01` 和 `manual`，没有新增 TXT。
 
+## 主区发布与撤回
+
+用临时 Go 测试直接调用 Portolan 的 RFC 2136 Adapter，沿用上述同一密钥。每次 Write 前先 Read，返回 Verified 后再次 Read 检查值、TTL 和逐成员 Proof。以下两个名称共执行 9 次写入，全部 Verified。
+
+| 名称与类型 | 新增 | 修改 | 撤回后另用签名 dig 查询 |
+| --- | --- | --- | --- |
+| `web.apps.primary.test` A | 192.0.2.8，60 秒 | 192.0.2.9，60 秒 | 仅剩预置的 192.0.2.1，60 秒 |
+| 同名 AAAA | 2001:db8::8，60 秒 | 2001:db8::9，120 秒 | NOERROR、空回答，带本区 SOA |
+| `edge.apps.primary.test` CNAME | web.apps.primary.test，60 秒 | other.apps.primary.test，120 秒 | NXDOMAIN，带本区 SOA |
+
+撤回后，`web.apps._portolan.primary.test` 和 `edge.apps._portolan.primary.test` 的 TXT 查询均返回 NXDOMAIN 和本区 SOA。业务 TXT 仍为 `manual`，上述回读均为 AA=1。
+
+另在 `pool.apps.primary.test` 创建两个 A（192.0.2.12、192.0.2.13），一次 Write 携带另一成员的 Approved，将两条 TTL 从 60 秒调整为 120 秒，分别撤回成功。对预置的 `alias.apps.primary.test` CNAME 执行 Adopt，读回确认新 Proof 生效，目标和 TTL 不变，随后撤回成功。这两项只验证协议适配层，未在容器联测中执行 CLI 确认流程。
+
 ## 条件转发区
 
 第一台将 `forward.test` 转发到第二台的同名主区，并在本地预置身份 TXT 和一条 A。分别对第一台发送带签名的查询，结果如下。
