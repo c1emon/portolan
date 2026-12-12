@@ -55,10 +55,10 @@ func (z *zoneState) serve(t *testing.T) *Adapter {
 				r.Rcode = dns.RcodeServerFailure
 				return
 			}
-			if z.mode == "alias disappeared" && z.updates > 0 && q.Question[0].Qtype == dns.TypeCNAME {
-				// A/AAAA returned the alias but the direct lookup sees only
-				// the residual marker at its separate owner.
-				z.records = slices.DeleteFunc(z.records, func(rr dns.RR) bool { return rr.Header().Rrtype == dns.TypeCNAME })
+			if z.mode == "owner disappeared" && z.updates > 0 && q.Question[0].Qtype == dns.TypeCNAME {
+				// The direct CNAME lookup sees NXDOMAIN after the address
+				// queries succeeded. Only the separate TXT marker survives.
+				z.records = slices.DeleteFunc(z.records, func(rr dns.RR) bool { return rr.Header().Name == host })
 			}
 			authority(t, q, r, z.records)
 			return
@@ -277,12 +277,19 @@ func TestUpdateWithoutEchoedZone(t *testing.T) {
 	}
 }
 
-func TestAliasDisappearsDuringReadback(t *testing.T) {
-	a := (&zoneState{mode: "alias disappeared"}).serve(t)
-	want := p.Value{Type: "CNAME", Data: "other.example.org", TTL: 60}
-	got := a.Write(t.Context(), p.Change{Host: host, Proof: "alias", Want: &want})
-	if got.Status != p.Written || got.Reason == "" {
-		t.Fatalf("inconsistent signed observation must remain unverified: %+v", got)
+func TestOwnerDisappearsDuringReadback(t *testing.T) {
+	for _, want := range []p.Value{
+		first.Value,
+		{Type: "AAAA", Data: "2001:db8::1", TTL: 60},
+		{Type: "CNAME", Data: "other.example.org", TTL: 60},
+	} {
+		t.Run(want.Type, func(t *testing.T) {
+			a := (&zoneState{mode: "owner disappeared"}).serve(t)
+			got := a.Write(t.Context(), p.Change{Host: host, Proof: "proof", Want: &want})
+			if got.Status != p.Written || got.Reason == "" {
+				t.Fatalf("inconsistent signed observation must remain unverified: %+v", got)
+			}
+		})
 	}
 }
 

@@ -37,17 +37,23 @@ func (a *Adapter) checkWildcard(ctx context.Context, parent string) error {
 	return nil
 }
 
-func (a *Adapter) checkPath(ctx context.Context, host string) ([]dns.RR, error) {
+func (a *Adapter) checkPath(ctx context.Context, host string) ([]dns.RR, bool, error) {
 	var aliases []dns.RR
+	// The apex already exists by virtue of its verified SOA. For any
+	// other owner the NS query distinguishes NXDOMAIN from NODATA.
+	ownerAbsent := false
 	checked := map[string]bool{a.zone: true} // Scope already checked the apex wildcard.
 	for _, name := range ancestors(host, a.zone) {
-		rr, _, err := a.query(ctx, name, dns.TypeNS)
+		rr, absent, err := a.query(ctx, name, dns.TypeNS)
 		if err != nil {
-			return nil, err
+			return nil, false, err
+		}
+		if name == host {
+			ownerAbsent = absent
 		}
 		for _, record := range rr {
 			if name != host || record.Header().Rrtype != dns.TypeCNAME {
-				return nil, fmt.Errorf("delegation or alias at %s", name)
+				return nil, false, fmt.Errorf("delegation or alias at %s", name)
 			}
 			aliases = append(aliases, record)
 		}
@@ -57,10 +63,10 @@ func (a *Adapter) checkPath(ctx context.Context, host string) ([]dns.RR, error) 
 		}
 		checked[parent] = true
 		if err := a.checkWildcard(ctx, parent); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 	}
-	return aliases, nil
+	return aliases, ownerAbsent, nil
 }
 
 func validValue(host, zone string, v p.Value) bool {
@@ -107,15 +113,18 @@ func (a *Adapter) Read(ctx context.Context, host string) (p.View, error) {
 	if _, err := a.Scope(ctx); err != nil {
 		return p.View{}, err
 	}
-	aliases, err := a.checkPath(ctx, host)
+	aliases, ownerAbsent, err := a.checkPath(ctx, host)
 	if err != nil {
 		return p.View{}, err
 	}
 	records := aliases
 	for _, typ := range []uint16{dns.TypeA, dns.TypeAAAA, dns.TypeCNAME} {
-		rr, _, err := a.query(ctx, host, typ)
+		rr, absent, err := a.query(ctx, host, typ)
 		if err != nil {
 			return p.View{}, err
+		}
+		if absent != ownerAbsent {
+			return p.View{}, fmt.Errorf("inconsistent DNS owner existence for %s", host)
 		}
 		// An alias at the owner is returned for every type, including NS.
 		// Never let an earlier answer mask a later absence. decode checks

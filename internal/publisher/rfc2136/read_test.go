@@ -44,10 +44,43 @@ func TestLongAliasIgnoresTarget(t *testing.T) {
 		if q.Question[0].Qtype == dns.TypeA {
 			r.Answer = append(r.Answer, businessRR(dns.Fqdn(alias.Data), first.Value))
 		}
+		if q.Question[0].Qtype == dns.TypeAAAA {
+			// A negative answer after following the alias does not mean
+			// that the alias owner is absent.
+			r.Rcode = dns.RcodeNameError
+			r.Ns = []dns.RR{parseRR(t, "example.org. 60 IN SOA ns.example.org. host.example.org. 1 2 3 4 5")}
+		}
 	})
 	v, err := a.Read(t.Context(), host)
 	if err != nil || !slices.Equal(v.Members, []p.Member{alias}) {
 		t.Fatalf("read %+v: %v", v, err)
+	}
+}
+
+func TestOwnerExistenceAcrossQueries(t *testing.T) {
+	for _, mode := range []string{"absent", "only TXT", "appears after NS"} {
+		t.Run(mode, func(t *testing.T) {
+			a := testServer(t, func(q, r *dns.Msg) {
+				var records []dns.RR
+				switch mode {
+				case "only TXT":
+					records = []dns.RR{parseRR(t, host+` 60 IN TXT "manual"`)}
+				case "appears after NS":
+					if q.Question[0].Qtype != dns.TypeNS {
+						records = []dns.RR{businessRR(host, first.Value)}
+					}
+				}
+				authority(t, q, r, records)
+			})
+			v, err := a.Read(t.Context(), host)
+			if mode == "appears after NS" {
+				if err == nil {
+					t.Fatal("combined NXDOMAIN with a later positive answer")
+				}
+			} else if err != nil || v.Conflict != "" || len(v.Members) != 0 {
+				t.Fatalf("expected consistent empty view, got %+v, %v", v, err)
+			}
+		})
 	}
 }
 
