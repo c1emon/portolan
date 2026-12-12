@@ -310,10 +310,16 @@ func serve(ctx context.Context, path string) error {
 	configure := func(c config.Controller, startup bool) ([]string, error) {
 		tokens, err := c.Tokens()
 		if err != nil {
+			if !startup {
+				eng.ConfigRejected(true)
+			}
 			return nil, err
 		}
 		ad, err := c.Adapters()
 		if err != nil {
+			if !startup {
+				eng.ConfigRejected(true)
+			}
 			return nil, err
 		}
 		return api.Configure(ctx, c.Platform, ad, tokens, startup)
@@ -349,10 +355,15 @@ func serve(ctx context.Context, path string) error {
 	reload := func() {
 		var next config.Controller
 		if err := config.Read(path, &next); err != nil {
+			eng.ConfigRejected(true)
 			reportReload(err)
-		} else if !reflect.DeepEqual(cfg, next) {
+		} else if reflect.DeepEqual(cfg, next) {
+			eng.ConfigRejected(false)
+			lastReloadError = ""
+		} else {
 			if next.Database != cfg.Database || next.Listen != cfg.Listen || next.Cert != cfg.Cert || next.Key != cfg.Key {
-				log.Print("listener and database changes require restart")
+				eng.ConfigRejected(true)
+				reportReload(errors.New("listener and database changes require restart"))
 			} else if remaining, err := configure(next, false); err != nil {
 				reportReload(err)
 			} else {

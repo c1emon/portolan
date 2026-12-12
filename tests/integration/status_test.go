@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/c1emon/portolan/internal/controller"
+	p "github.com/c1emon/portolan/internal/publication"
 )
 
 func queryStatus(t *testing.T, api *controller.API, path, token string, code int) controller.Status {
@@ -96,5 +97,64 @@ func TestStatusCLI(t *testing.T) {
 	t.Setenv("PORTOLAN_ADMIN_TOKEN", "source")
 	if exec.Command(bin, "status").Run() == nil {
 		t.Fatal("unauthorized status succeeded")
+	}
+}
+
+func TestStatusMissingBackendAndCandidate(t *testing.T) {
+	l := setup(t)
+	independent(l)
+	api := &controller.API{Engine: l.engine}
+	setTokens(l, api, map[string]string{"admin-secret": "@admin"})
+	l.accept(p.Snapshot{Format: p.IndependentFormat, Source: "file", Synced: true, Version: 1, Ready: []p.Declaration{{Ref: p.Ref{Object: host, Host: host}, Backend: "vip"}}})
+	l.run()
+	failures := func() []controller.Failure { return *queryStatus(t, api, "/failures", "admin-secret", 200).Failures }
+	rows := failures()
+	if len(rows) == 0 || rows[0].Backend != "vip" || rows[0].Owner != "file" {
+		t.Fatal("missing backend diagnosis")
+	}
+	old := l.ad["edge"]
+	l.ad["edge"] = &unstable{target: l.targets["edge"]}
+	if l.engine.Configure(l.ctx, l.cfg.Platform, l.ad) == nil {
+		t.Fatal("candidate accepted")
+	}
+	found := false
+	for _, row := range failures() {
+		if row.Stage == "configuration" && row.Target == "edge" && row.NextRetry != nil {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("missing candidate diagnosis")
+	}
+	l.ad["edge"] = old
+	l.configure()
+	for _, row := range failures() {
+		if row.Stage == "configuration" {
+			t.Fatal("stale candidate")
+		}
+	}
+}
+func TestStatusResolutionRemovesFailure(t *testing.T) {
+	l := setup(t)
+	l.policy(edgeOnly)
+	api := &controller.API{Engine: l.engine}
+	setTokens(l, api, map[string]string{"admin-secret": "@admin"})
+	a := l.targets["edge"]
+	a.unknown = true
+	a.loseProof = true
+	l.accept(snap(1, route()))
+	l.run()
+	l.accept(snap(2))
+	l.run()
+	s := l.step("edge", "SNI")
+	if err := l.engine.ResolveUnowned(l.ctx, controller.Confirmation(s)); err != nil {
+		t.Fatal(err)
+	}
+	if len(*queryStatus(t, api, "/failures", "admin-secret", 200).Failures) != 0 {
+		t.Fatal("resolved operation retained")
+	}
+	l.run()
+	if queryStatus(t, api, "", "admin-secret", 200).Overview.Problems != 0 {
+		t.Fatal("operation revived")
 	}
 }

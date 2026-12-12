@@ -47,6 +47,7 @@ type Engine struct {
 	contacts       map[string]time.Time
 	summary        Overview
 	problems       map[string]Failure
+	candidate      *faultKey
 	tokens         map[string]string
 	revision       uint64
 	inputs         uint64
@@ -554,11 +555,7 @@ func (c *Engine) run(ctx context.Context, confirmation string, wake <-chan struc
 			return plan.Report{}, err
 		}
 	}
-	r, err := c.steps(ctx, confirmation, attempted)
-	if confirmation == "" || r.Receipt != nil {
-		c.remember(r, err)
-	}
-	return r, err
+	return c.steps(ctx, confirmation, attempted)
 }
 func (c *Engine) steps(ctx context.Context, confirmation string, attempted map[string]bool) (plan.Report, error) {
 	cache := ctx.Value(roundKey{}).(*round)
@@ -668,6 +665,9 @@ func (c *Engine) steps(ctx context.Context, confirmation string, attempted map[s
 			if confirmation != "" && Confirmation(s) == confirmation {
 				updated := c.calculate(ctx)
 				updated.Receipt = receipt(s, result)
+				if ctx.Err() == nil {
+					c.remember(updated)
+				}
 				c.mu.Unlock()
 				if result.Status != pub.Verified {
 					return updated, executionError{updated.Receipt}
@@ -678,6 +678,9 @@ func (c *Engine) steps(ctx context.Context, confirmation string, attempted map[s
 			break
 		}
 		if !progress && cache.only == "" {
+			if confirmation == "" {
+				c.remember(r)
+			}
 			for name := range c.state.Migrations {
 				complete := true
 				for _, s := range r.Steps {
@@ -735,7 +738,15 @@ func (c *Engine) resolveUnowned(ctx context.Context, token string, selected *pla
 		next.Resolutions[item.Attempt] = s.Key()
 		*selected = *receipt(s, pub.Result{Status: pub.Verified})
 		next.reconcileOwners()
-		return c.commit(next, c.platform)
+		if err := c.commit(next, c.platform); err != nil {
+			return err
+		}
+		c.outcome(s, pub.Result{Status: pub.Verified})
+		delete(c.problems, s.Key())
+		if c.summary.AwaitingConfirmation > 0 {
+			c.summary.AwaitingConfirmation--
+		}
+		return nil
 	}
 	return fmt.Errorf("unowned confirmation expired or blocked")
 }

@@ -70,23 +70,57 @@ func problem(s plan.Step) Failure {
 	return f
 }
 
-func (c *Engine) remember(r plan.Report, err error) {
+// ConfigRejected reports a failure before an adapter candidate was built.
+// No parser error, credential reference or candidate content is retained.
+func (c *Engine) ConfigRejected(rejected bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.summary = Overview{LastReconcile: timestamp(c.health.now().UTC()), Result: "completed"}
-	if err != nil {
-		c.summary.Result = "interrupted"
+	c.candidate = nil
+	if rejected {
+		c.candidate = &faultKey{}
 	}
+}
+
+// Called under mu with a complete report, never a worker's partial view.
+func (c *Engine) remember(r plan.Report) {
+	c.summary = Overview{LastReconcile: timestamp(c.health.now().UTC()), Result: "completed"}
+	live := map[faultKey]bool{}
 	c.problems = map[string]Failure{}
 	for _, s := range r.Steps {
+		live[keyFor(s.Target, s.Host, "read", c.adapters[s.Target])] = true
+		live[c.writeKey(s)] = true
 		if s.Action == "none" {
 			continue
 		}
 		f := problem(s)
-		if s.Last.Recovery == pub.Permission || dependencies(s, r) && (s.Action == "adopt" || s.Action == "resolve-unowned" || executable(s.Action) && (s.Mode == "manual" || s.Last.Recovery == pub.Permission)) {
+		if s.Last.Recovery == pub.Permission || dependencies(s, r) && (s.Action == "adopt" || s.Action == "resolve-unowned" || executable(s.Action) && s.Mode == "manual") {
 			c.summary.AwaitingConfirmation++
 		}
 		c.problems[s.Key()] = f
+	}
+	// A withdrawal can leave no step that could ever report recovery.
+	c.health.Lock()
+	for k := range c.health.faults {
+		if (k.stage == "write" || k.stage == "read") && !live[k] && !c.busy[c.state.Scopes[k.target]] {
+			delete(c.health.faults, k)
+		}
+	}
+	c.health.Unlock()
+	if len(r.Issues) > 0 {
+		in := c.planningInput()
+		for _, cl := range in.Claims {
+			if in.PendingBackends[plan.Association{Source: cl.Source, Ref: cl.Ref}] == "" {
+				continue
+			}
+			backend := cl.Backend
+			if b, err := c.platform.BindingFor(cl); err == nil {
+				backend, _ = b.SelectBackend(cl.Backend)
+			}
+			c.problems["claim/"+grantKey(cl.Source, cl.Ref)] = Failure{Owner: cl.Source, Backend: backend, Object: cl.Host, Stage: "plan", Reason: "check backend availability and authorization", Recovery: pub.Review}
+		}
+		if len(c.problems) == 0 {
+			c.problems["plan"] = Failure{Stage: "plan", Reason: "review declaration, policy and ownership issues", Recovery: pub.Review}
+		}
 	}
 	if len(c.problems) > 0 || len(r.Issues) > 0 {
 		c.summary.Result = "unresolved"
@@ -166,6 +200,16 @@ func (c *Engine) status(section string) Status {
 	m := c.health
 	m.Lock()
 	defer m.Unlock()
+	if k := c.candidate; k != nil {
+		failure := Failure{Target: k.target, Stage: "configuration", Reason: "candidate rejected; check configuration", Recovery: pub.Review}
+		if fault, ok := m.faults[*k]; ok {
+			failure.Count = fault.Count
+			failure.NextRetry = timestamp(fault.Next)
+			failure.Recovery = fault.Recovery
+			failure.Reason = "candidate identity unconfirmed; active configuration retained"
+		}
+		issues["configuration"] = failure
+	}
 	for _, id := range slices.Sorted(maps.Keys(c.platform.Targets)) {
 		key := keyFor(id, "", "", c.connections[id])
 		row := TargetStatus{Target: id, LastObservation: timestamp(m.observed[key]), State: "unknown"}
