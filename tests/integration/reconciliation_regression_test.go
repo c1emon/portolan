@@ -3,18 +3,19 @@ package integration
 import (
 	"context"
 	"fmt"
-	"github.com/c1emon/portolan/internal/controller"
-	"github.com/c1emon/portolan/internal/plan"
-	pub "github.com/c1emon/portolan/internal/publisher"
-	"github.com/c1emon/portolan/internal/publisher/cloudflare"
-	cf "github.com/cloudflare/cloudflare-go/v7"
-	"github.com/cloudflare/cloudflare-go/v7/option"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/c1emon/portolan/internal/controller"
+	"github.com/c1emon/portolan/internal/plan"
+	pub "github.com/c1emon/portolan/internal/publisher"
+	"github.com/c1emon/portolan/internal/publisher/cloudflare"
+	cf "github.com/cloudflare/cloudflare-go/v7"
+	"github.com/cloudflare/cloudflare-go/v7/option"
 )
 
 type reviewDNS struct {
@@ -30,7 +31,12 @@ func TestReplacementDependencyDuringPreflight(t *testing.T) {
 	l, a := publishedAlias(t)
 	l.ad["internal"] = &reviewDNS{a, l.targets["edge"]}
 	l.policy(func(p *plan.Policy) { p.Targets["internal"] = plan.Options{DependsOn: "edge"} })
-	l.run()
+	report := l.run()
+	for _, s := range report.Steps {
+		if s.Target == "edge" && s.Action == "none" || s.Target == "internal" && s.Type == "CNAME" && s.Action != "wait" {
+			t.Fatal("stale parent report", s.Target, s.Action)
+		}
+	}
 	if a.writes != 1 || len(a.records[host]) != 1 {
 		t.Fatal("removed alias after replacement lost its entrance")
 	}
@@ -220,5 +226,88 @@ func TestReviewHoldsUnchangedInput(t *testing.T) {
 	l.run()
 	if a.writes != 2 {
 		t.Fatal("new input not retried")
+	}
+}
+
+type finalList struct {
+	*target
+	calls   int
+	change  func()
+	timeout bool
+}
+
+func (a *finalList) Read(ctx context.Context, h string) (pub.View, error) {
+	a.calls++
+	if a.calls == 2 {
+		a.change()
+		if a.timeout {
+			return pub.View{}, context.DeadlineExceeded
+		}
+	}
+	return a.target.Read(ctx, h)
+}
+func TestFinalListUnrelatedCommit(t *testing.T) {
+	for _, timeout := range []bool{false, true} {
+		l := setup(t)
+		a := &finalList{target: l.targets["public"], timeout: timeout, change: func() { s := snap(1); s.Source = "other"; l.accept(s) }}
+		l.ad["public"] = a
+		l.policy(func(p *plan.Policy) { p.Targets = map[string]plan.Options{"public": {}} })
+		l.accept(snap(1, route()))
+		l.run()
+		if timeout {
+			l.run()
+			if a.writes != 0 {
+				t.Fatal("unrelated commit bypassed backoff")
+			}
+		} else if a.writes != 1 || a.calls != 4 {
+			t.Fatal("repeated final list", a.calls, a.writes)
+		}
+	}
+}
+
+func TestResolutionCannotProbeUnrelatedFailure(t *testing.T) {
+	l := setup(t)
+	a := &counted{target: l.targets["edge"]}
+	l.ad["edge"] = a
+	l.policy(edgeOnly)
+	l.accept(snap(1, route()))
+	a.scope = "wrong"
+	l.run()
+	before := a.scopes
+	if err := l.engine.ResolveUnowned(l.ctx, "expired"); err == nil || a.scopes != before {
+		t.Fatal("unrelated probe bypassed backoff")
+	}
+}
+func TestResolutionPreservesOtherConfirmation(t *testing.T) {
+	l := setup(t)
+	l.policy(edgeOnly)
+	api := &controller.API{Engine: l.engine}
+	setTokens(l, api, map[string]string{"admin-secret": "@admin"})
+	a := l.targets["edge"]
+	a.unknown = true
+	a.loseProof = true
+	l.accept(snap(1, route()))
+	l.run()
+	other := route()
+	other.Host = "other.example.com"
+	l.policy(func(p *plan.Policy) { p.Mode = "manual" })
+	l.accept(snap(2, route(), other))
+	l.run()
+	before := queryStatus(t, api, "", "admin-secret", 200).Overview.AwaitingConfirmation
+	l.accept(snap(3, other))
+	var token string
+	for _, s := range l.engine.Plan(l.ctx).Steps {
+		if s.Action == "resolve-unowned" {
+			token = controller.Confirmation(s)
+		}
+	}
+	if token == "" {
+		t.Fatal("missing resolution")
+	}
+	if err := l.engine.ResolveUnowned(l.ctx, token); err != nil {
+		t.Fatal(err)
+	}
+	if before != 1 || queryStatus(t, api, "", "admin-secret", 200).Overview.AwaitingConfirmation != 1 {
+		t.Fatal("lost unrelated confirmation", before)
 	}
 }

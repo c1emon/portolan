@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"sync"
 	"time"
 
@@ -34,9 +35,12 @@ type fault struct {
 	Recovery     pub.Recovery
 	Code         int
 	ReviewInput  string
+	Cause        string
 }
 type resolveKey struct{}
+type freshKey struct{}
 type probe struct {
+	serial uint64
 	done   chan struct{}
 	scope  string
 	lookup func(string) (pub.View, error)
@@ -45,6 +49,7 @@ type probe struct {
 type monitor struct {
 	sync.Mutex
 	gates            sync.Map
+	serial           uint64
 	now              func() time.Time
 	faults           map[faultKey]fault
 	probes           map[faultKey]*probe
@@ -68,7 +73,21 @@ func (m *monitor) blocked(k faultKey) bool {
 func (m *monitor) record(k faultKey, status pub.Outcome, recovery pub.Recovery) {
 	m.recordResult(k, pub.Result{Status: status, Recovery: recovery})
 }
-func (m *monitor) recordResult(k faultKey, r pub.Result) {
+func (m *monitor) recordResult(k faultKey, r pub.Result) { m.recordCause(k, r, "") }
+func (m *monitor) probeFailure(k faultKey, err error) {
+	cause := "observation unavailable"
+	var network net.Error
+	switch {
+	case errors.Is(err, errScopeChanged):
+		cause = "physical scope changed"
+	case errors.Is(err, context.DeadlineExceeded) || errors.As(err, &network) && network.Timeout():
+		cause = "observation timed out"
+	case k.stage == "identity":
+		cause = "identity unconfirmed"
+	}
+	m.recordCause(k, pub.Result{Status: pub.Rejected, Recovery: pub.Retry}, cause)
+}
+func (m *monitor) recordCause(k faultKey, r pub.Result, cause string) {
 	status, recovery := r.Status, r.Recovery
 	m.Lock()
 	defer m.Unlock()
@@ -89,7 +108,8 @@ func (m *monitor) recordResult(k faultKey, r pub.Result) {
 		}
 		return
 	}
-	changed := f.Status != status || f.Recovery != recovery || f.Code != r.Code
+	changed := f.Status != status || f.Recovery != recovery || f.Code != r.Code || f.Cause != cause
+	f.Cause = cause
 	f.Code = r.Code
 	f.ReviewInput = r.ReviewInput
 	f.Count++
@@ -101,7 +121,7 @@ func (m *monitor) recordResult(k faultKey, r pub.Result) {
 		f.Next = time.Time{}
 	}
 	if changed || now.Sub(f.Logged) >= time.Minute {
-		log.Printf("publication target=%s host=%s stage=%s status=%q recovery=%s code=%d count=%d", k.target, k.host, k.stage, status, recovery, r.Code, f.Count)
+		log.Printf("publication target=%s host=%s stage=%s status=%q recovery=%s code=%d cause=%q count=%d", k.target, k.host, k.stage, status, recovery, r.Code, cause, f.Count)
 		f.Logged = now
 	}
 	m.faults[k] = f
@@ -115,10 +135,25 @@ var errBackoff = errors.New("target awaiting retry")
 func (m *monitor) identity(ctx context.Context, id string, a pub.Adapter, expected string) *probe {
 	k := keyFor(id, "", "identity", a)
 	m.Lock()
+	// An invalidated dependency needs a request started after invalidation.
+	// Drain older probes before considering coalescing with a newer one.
+	if ctx.Value(freshKey{}) == true {
+		if prior := m.probes[k]; prior != nil {
+			m.Unlock()
+			select {
+			case <-prior.done:
+			case <-ctx.Done():
+				return &probe{err: ctx.Err()}
+			}
+			m.Lock()
+		}
+	}
 	// An explicit administrator resolution requires fresh evidence even during automatic backoff.
-	if m.now().Before(m.faults[k].Next) && ctx.Value(resolveKey{}) != true {
+	if m.now().Before(m.faults[k].Next) && ctx.Value(resolveKey{}) != id {
+		m.serial++
+		p := &probe{serial: m.serial, err: errBackoff}
 		m.Unlock()
-		return &probe{err: errBackoff}
+		return p
 	}
 	if p := m.probes[k]; p != nil {
 		m.Unlock()
@@ -129,7 +164,8 @@ func (m *monitor) identity(ctx context.Context, id string, a pub.Adapter, expect
 			return &probe{err: ctx.Err()}
 		}
 	}
-	p := &probe{done: make(chan struct{})}
+	m.serial++
+	p := &probe{serial: m.serial, done: make(chan struct{})}
 	m.probes[k] = p
 	m.Unlock()
 	if b, ok := a.(pub.Snapshotter); ok {
@@ -145,7 +181,7 @@ func (m *monitor) identity(ctx context.Context, id string, a pub.Adapter, expect
 	}
 	if ctx.Err() == nil {
 		if p.err != nil {
-			m.record(k, pub.Rejected, pub.Retry)
+			m.probeFailure(k, p.err)
 		} else {
 			m.record(k, pub.Verified, "")
 		}

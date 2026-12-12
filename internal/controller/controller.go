@@ -38,25 +38,27 @@ type State struct {
 	Migrations       map[string][]plan.Item
 }
 type Engine struct {
-	mu             sync.Mutex
-	busy           map[string]bool
-	epoch          map[string]uint64
-	beforeSend     func()
-	health         *monitor
-	connections    map[string]pub.Adapter
-	contacts       map[string]time.Time
-	summary        Overview
-	problems       map[string]Failure
-	candidate      *faultKey
-	tokens         map[string]string
-	revision       uint64
-	inputs         uint64
-	configRevision uint64
-	db             store.DB
-	state          State
-	platform       plan.Platform
-	adapters       map[string]pub.Adapter
-	storageErr     error
+	mu              sync.Mutex
+	busy            map[string]bool
+	epoch           map[string]uint64
+	beforeSend      func()
+	health          *monitor
+	connections     map[string]pub.Adapter
+	contacts        map[string]time.Time
+	summary         Overview
+	problems        map[string]Failure
+	candidate       *faultKey
+	resolutionHints map[string][32]byte
+	awaiting        map[string]bool
+	tokens          map[string]string
+	revision        uint64
+	inputs          uint64
+	configRevision  uint64
+	db              store.DB
+	state           State
+	platform        plan.Platform
+	adapters        map[string]pub.Adapter
+	storageErr      error
 }
 
 func Open(db store.DB) (*Engine, error) {
@@ -198,7 +200,7 @@ func (c *Engine) calculate(ctx context.Context) plan.Report {
 		c.syncRound(ctx)
 		rev := c.revision
 		gen := c.configRevision
-		view := Engine{health: c.health, busy: maps.Clone(c.busy), state: c.state, platform: c.platform, adapters: c.adapters, storageErr: c.storageErr}
+		view := Engine{health: c.health, epoch: maps.Clone(c.epoch), busy: maps.Clone(c.busy), state: c.state, platform: c.platform, adapters: c.adapters, storageErr: c.storageErr}
 		view.state.Inventory = maps.Clone(c.state.Inventory)
 		view.state.Owners = maps.Clone(c.state.Owners)
 		view.state.Sources = maps.Clone(c.state.Sources)
@@ -287,6 +289,20 @@ func (c *Engine) observeTargets(ctx context.Context, in plan.Input) plan.Report 
 			in.Errors[g] = "target unavailable"
 			continue
 		}
+		if cache, _ := ctx.Value(roundKey{}).(*round); cache != nil && cache.local {
+			o := cache.targets[n[0]]
+			if o == nil || o.err != nil || o.scope != c.state.Scopes[n[0]] || o.connection != keyFor(n[0], "", "", a).connection || cache.epochs[n[0]] != c.epoch[n[0]] {
+				in.Errors[g] = "awaiting current observation"
+				continue
+			}
+			v, ok := o.views[n[1]]
+			if !ok || o.errors[n[1]] != nil {
+				in.Errors[g] = "observation unavailable"
+				continue
+			}
+			in.Views[g] = v
+			continue
+		}
 		gate := c.health.gate(c.state.Scopes[n[0]])
 		gate.RLock()
 		o := c.health.observe(ctx, n[0], a, c.state.Scopes[n[0]])
@@ -342,7 +358,28 @@ func (c *Engine) observeTargets(ctx context.Context, in plan.Input) plan.Report 
 func (c *Engine) Plan(ctx context.Context) plan.Report {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.calculate(newRound(ctx))
+	r := c.calculate(newRound(ctx))
+	c.trackResolutionHints(r)
+	return r
+}
+
+// A hint only scopes an early identity retry. The current live plan must
+// independently authorize the operation, even with a matching hint.
+func (c *Engine) trackResolutionHints(r plan.Report) {
+	if c.resolutionHints == nil {
+		c.resolutionHints = map[string][32]byte{}
+	}
+	for key := range c.resolutionHints {
+		if !c.state.Inventory[key].UnprovenCreate() {
+			delete(c.resolutionHints, key)
+		}
+	}
+	for _, s := range r.Steps {
+		if s.Action == "resolve-unowned" {
+			c.resolutionHints[s.Key()] = sha256.Sum256([]byte(Confirmation(s)))
+		}
+	}
+
 }
 func Confirmation(s plan.Step) string {
 	if s.RRset != "" {
@@ -555,6 +592,9 @@ func (c *Engine) run(ctx context.Context, confirmation string, wake <-chan struc
 			return plan.Report{}, err
 		}
 	}
+	if wake != nil {
+		ctx.Value(roundKey{}).(*round).local = true
+	}
 	return c.steps(ctx, confirmation, attempted)
 }
 func (c *Engine) steps(ctx context.Context, confirmation string, attempted map[string]bool) (plan.Report, error) {
@@ -586,6 +626,9 @@ func (c *Engine) steps(ctx context.Context, confirmation string, attempted map[s
 		}
 		progress := false
 		for _, s := range r.Steps {
+			if cache.local {
+				break
+			}
 			if cache.only != "" && s.Target != cache.only || c.busy[c.state.Scopes[s.Target]] {
 				continue
 			}
@@ -714,10 +757,16 @@ func (c *Engine) ResolveUnowned(ctx context.Context, token string) error {
 	return c.resolveUnowned(ctx, token, new(plan.Receipt))
 }
 func (c *Engine) resolveUnowned(ctx context.Context, token string, selected *plan.Receipt) error {
-	ctx = context.WithValue(ctx, resolveKey{}, true)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	r := c.calculate(ctx)
+	digest := sha256.Sum256([]byte(token))
+	for key, hint := range c.resolutionHints {
+		if i := c.state.Inventory[key]; hint == digest && i.UnprovenCreate() {
+			ctx = context.WithValue(ctx, resolveKey{}, i.Target)
+			break
+		}
+	}
+	r := c.calculate(newRound(ctx))
 	if !c.allowed(ctx) {
 		return errRevoked
 	}
@@ -743,9 +792,9 @@ func (c *Engine) resolveUnowned(ctx context.Context, token string, selected *pla
 		}
 		c.outcome(s, pub.Result{Status: pub.Verified})
 		delete(c.problems, s.Key())
-		if c.summary.AwaitingConfirmation > 0 {
-			c.summary.AwaitingConfirmation--
-		}
+		delete(c.resolutionHints, s.Key())
+		delete(c.awaiting, s.Key())
+		c.summary.AwaitingConfirmation = len(c.awaiting)
 		return nil
 	}
 	return fmt.Errorf("unowned confirmation expired or blocked")

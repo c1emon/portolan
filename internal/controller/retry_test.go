@@ -7,6 +7,7 @@ import (
 	"log"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/c1emon/portolan/internal/plan"
@@ -110,5 +111,38 @@ func TestUnexpectedScopeAndReasonChange(t *testing.T) {
 	}
 	if strings.Count(logs.String(), "stage=write") != 2 || !strings.Contains(logs.String(), "code=429") || strings.Contains(logs.String(), "private") {
 		t.Fatal("cause transition")
+	}
+}
+
+func TestFreshDependencyDoesNotJoinOldSnapshot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMonitor()
+		a := new(snapshotTarget)
+		k := keyFor("edge", "", "identity", a)
+		old := &probe{done: make(chan struct{}), scope: "zone"}
+		m.probes[k] = old
+		fresh := make(chan *probe, 1)
+		go func() { fresh <- m.identity(context.WithValue(t.Context(), freshKey{}, true), "edge", a, "zone") }()
+		synctest.Wait()
+		m.Lock()
+		delete(m.probes, k)
+		close(old.done)
+		m.Unlock()
+		if got := <-fresh; got == old || got.err != nil || a.calls != 1 {
+			t.Fatal("reused invalidated snapshot")
+		}
+	})
+}
+func TestProbeReasonTransition(t *testing.T) {
+	m := newMonitor()
+	k := faultKey{target: "edge", stage: "identity"}
+	var logs bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&logs)
+	defer log.SetOutput(prev)
+	m.probeFailure(k, context.DeadlineExceeded)
+	m.probeFailure(k, errScopeChanged)
+	if !strings.Contains(logs.String(), "physical scope changed") || !strings.Contains(logs.String(), "observation timed out") {
+		t.Fatal("reason transition missing")
 	}
 }

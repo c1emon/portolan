@@ -51,7 +51,7 @@ retry:
 			invalidate(ctx, member.DependsOn, "")
 		}
 	}
-	r := c.calculate(ctx)
+	r := c.calculate(context.WithValue(ctx, freshKey{}, true))
 	if !c.allowed(ctx) {
 		return nil, pub.Result{Status: pub.Conflict, Reason: "authorization revoked"}
 	}
@@ -279,10 +279,23 @@ func (c *Engine) ready(ctx context.Context, s plan.Step, r plan.Report, ch pub.C
 			c.mu.Unlock()
 			v, err := a.Read(ctx, s.Host)
 			c.mu.Lock()
+			if rev != c.revision {
+				// The gate is held. Re-check current grants and dependencies
+				// from this round without joining another remote wait.
+				local := *ctx.Value(roundKey{}).(*round)
+				local.local = true
+				if !stillSelected(c.observe(context.WithValue(ctx, roundKey{}, &local)), s) {
+					gate.Unlock()
+					if !stillSelected(c.calculate(ctx), s) {
+						break
+					}
+					continue
+				}
+			}
 			if err != nil {
 				gate.Unlock()
 				result := pub.Result{Status: pub.Rejected, Recovery: pub.Retry, Reason: "preflight unavailable"}
-				if c.allowed(ctx) && rev == c.revision {
+				if c.allowed(ctx) {
 					c.outcome(s, result)
 				}
 				return nil, nil, result
@@ -291,13 +304,7 @@ func (c *Engine) ready(ctx context.Context, s plan.Step, r plan.Report, ch pub.C
 				gate.Unlock()
 				return nil, nil, pub.Result{Status: pub.Conflict, Reason: "observation changed"}
 			}
-			if rev != c.revision {
-				gate.Unlock()
-				if !stillSelected(c.calculate(ctx), s) {
-					break
-				}
-				continue
-			}
+
 		}
 		if c.allowed(ctx) && c.storageErr == nil {
 			return send, gate.Unlock, pub.Result{}

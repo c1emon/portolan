@@ -83,6 +83,8 @@ func (c *Engine) ConfigRejected(rejected bool) {
 
 // Called under mu with a complete report, never a worker's partial view.
 func (c *Engine) remember(r plan.Report) {
+	c.trackResolutionHints(r)
+	c.awaiting = map[string]bool{}
 	c.summary = Overview{LastReconcile: timestamp(c.health.now().UTC()), Result: "completed"}
 	live := map[faultKey]bool{}
 	c.problems = map[string]Failure{}
@@ -94,10 +96,11 @@ func (c *Engine) remember(r plan.Report) {
 		}
 		f := problem(s)
 		if s.Last.Recovery == pub.Permission || dependencies(s, r) && (s.Action == "adopt" || s.Action == "resolve-unowned" || executable(s.Action) && s.Mode == "manual") {
-			c.summary.AwaitingConfirmation++
+			c.awaiting[s.Key()] = true
 		}
 		c.problems[s.Key()] = f
 	}
+	c.summary.AwaitingConfirmation = len(c.awaiting)
 	// A withdrawal can leave no step that could ever report recovery.
 	c.health.Lock()
 	for k := range c.health.faults {
@@ -236,6 +239,9 @@ func (c *Engine) status(section string) Status {
 			f.Count = v.Count
 			f.NextRetry = timestamp(v.Next)
 			f.classify(v.Status, v.Recovery)
+			if v.Cause != "" {
+				f.Reason = v.Cause
+			}
 			issues[object] = f
 		}
 		if c.busy[c.state.Scopes[id]] {

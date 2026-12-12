@@ -6,7 +6,6 @@ import (
 	"maps"
 
 	"github.com/c1emon/portolan/internal/plan"
-
 	pub "github.com/c1emon/portolan/internal/publisher"
 )
 
@@ -14,6 +13,7 @@ import (
 type roundKey struct{}
 type round struct {
 	automatic bool
+	local     bool
 	only      string
 	entrances map[string]bool
 	epochs    map[string]uint64
@@ -21,12 +21,14 @@ type round struct {
 	targets   map[string]*observations
 }
 type observations struct {
-	scope  string
-	err    error
-	read   func(string) (pub.View, error)
-	views  map[string]pub.View
-	errors map[string]error
-	shared bool
+	scope      string
+	serial     uint64
+	connection [32]byte
+	err        error
+	read       func(string) (pub.View, error)
+	views      map[string]pub.View
+	errors     map[string]error
+	shared     bool
 }
 
 func newRound(ctx context.Context) context.Context {
@@ -51,6 +53,8 @@ func (m *monitor) observe(ctx context.Context, id string, a pub.Adapter, expecte
 	}
 	o := &observations{views: map[string]pub.View{}, errors: map[string]error{}}
 	p := m.identity(ctx, id, a, expected)
+	o.serial = p.serial
+	o.connection = keyFor(id, "", "", a).connection
 	o.scope, o.err, o.shared = p.scope, p.err, p.lookup != nil
 	o.read = func(h string) (pub.View, error) {
 		k := keyFor(id, h, "read", a)
@@ -66,7 +70,7 @@ func (m *monitor) observe(ctx context.Context, id string, a pub.Adapter, expecte
 		}
 		if ctx.Err() == nil {
 			if err != nil {
-				m.record(k, pub.Rejected, pub.Retry)
+				m.probeFailure(k, err)
 			} else {
 				m.record(k, pub.Verified, "")
 			}
@@ -233,9 +237,20 @@ func (c *Engine) independent(ctx context.Context, attempted map[string]bool, wak
 			}
 			finished[id] = true
 			cache := result.cache
+			// A DNS worker may have refreshed an entrance while preparing
+			// a mutation. Preserve the newest probe, regardless of finish order.
+			if cache.config > parent.config {
+				clear(parent.targets)
+				parent.config = cache.config
+			}
 			if cache.config == parent.config {
-				parent.targets[id] = cache.targets[id]
-				parent.epochs[id] = cache.epochs[id]
+				for target, obs := range cache.targets {
+					prior := parent.targets[target]
+					if prior == nil || obs.serial > prior.serial || target == id && obs.serial == prior.serial {
+						parent.targets[target] = obs
+						parent.epochs[target] = cache.epochs[target]
+					}
+				}
 			}
 			maps.Copy(attempted, result.tried)
 			for dst, deps := range graph {
