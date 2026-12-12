@@ -90,3 +90,26 @@ func TestRecordIDs(t *testing.T) {
 		}
 	}
 }
+
+func TestMismatchedRecordReceipt(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == "GET" {
+			fmt.Fprint(w, `{"success":true,"result":[{"id":"chosen","name":"a.example.com","type":"A","content":"192.0.2.1","ttl":60}]}`)
+			return
+		}
+		fmt.Fprint(w, `{"success":true,"result":{"id":"other"}}`)
+	}))
+	defer srv.Close()
+	a := &Adapter{cf.NewClient(option.WithBaseURL(srv.URL), option.WithAPIToken("testing"), option.WithMaxRetries(0)), "zone", "example.com"}
+	v, err := a.Read(t.Context(), "a.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []*p.Value{nil, {Type: "A", Data: "192.0.2.2", TTL: 60}} {
+		res := a.Write(t.Context(), p.Change{Host: "a.example.com", Before: v, ID: "chosen", Want: want})
+		if res.Status != p.Conflict || res.ID != "" {
+			t.Fatal("accepted contradictory record receipt")
+		}
+	}
+}

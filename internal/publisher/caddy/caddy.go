@@ -164,23 +164,30 @@ func (a *Adapter) Read(ctx context.Context, h string) (p.View, error) {
 	return v, nil
 }
 func (a *Adapter) Write(ctx context.Context, c p.Change) p.Result {
+	send, result := a.Prepare(ctx, c, false)
+	if send == nil {
+		return result
+	}
+	return send()
+}
+func (a *Adapter) Prepare(ctx context.Context, c p.Change, adopt bool) (func() p.Result, p.Result) {
 	server, rs, tag, e := a.load(ctx)
 	if e != nil || tag == "" {
-		return p.Result{Status: p.Rejected, Reason: "missing Caddy precondition"}
+		return nil, p.Result{Status: p.Rejected, Reason: "missing Caddy precondition"}
 	}
 	v, i := inspect(rs, c.Host, tag, a.Insert)
 	if !reflect.DeepEqual(v, c.Before) || v.Conflict != "" {
-		return p.Result{Status: p.Rejected, Reason: "Caddy observation changed"}
+		return nil, p.Result{Status: p.Rejected, Reason: "Caddy observation changed"}
 	}
 	id := c.ID
 	if c.Want == nil {
 		if i < 0 || id != v.Members[0].ID {
-			return p.Result{Status: p.Rejected, Reason: "SNI identity changed"}
+			return nil, p.Result{Status: p.Rejected, Reason: "SNI identity changed"}
 		}
 		rs = slices.Delete(rs, i, i+1)
 	} else if i < 0 {
 		if id != "" {
-			return p.Result{Status: p.Rejected}
+			return nil, p.Result{Status: p.Rejected}
 		}
 		id = "portolan-" + c.Proof
 		at := a.Insert
@@ -190,20 +197,22 @@ func (a *Adapter) Write(ctx context.Context, c p.Change) p.Result {
 		rs = slices.Insert(rs, at, route(c.Host, c.Want.Data, id))
 	} else {
 		if v.Members[0].ID != id {
-			return p.Result{Status: p.Rejected}
+			return nil, p.Result{Status: p.Rejected}
 		}
 		rs[i]["handle"] = route(c.Host, c.Want.Data, id)["handle"]
 		rs[i]["@id"] = raw(id)
 	}
 	server["routes"] = raw(rs)
-	res, e := a.request(ctx, "PATCH", raw(server), tag)
-	if e != nil {
-		return p.Result{Status: p.Unknown, Reason: "Caddy response unavailable"}
-	}
-	defer res.Body.Close()
-	if res.StatusCode/100 != 2 {
-		return p.Result{Status: p.Rejected, Reason: fmt.Sprintf("Caddy HTTP %d", res.StatusCode)}
-	}
-	return p.Result{Status: p.Written, ID: id}
+	return func() p.Result {
+		res, e := a.request(ctx, "PATCH", raw(server), tag)
+		if e != nil {
+			return p.Result{Status: p.Unknown, Reason: "Caddy response unavailable"}
+		}
+		defer res.Body.Close()
+		if res.StatusCode/100 != 2 {
+			return p.Result{Status: p.Rejected, Reason: fmt.Sprintf("Caddy HTTP %d", res.StatusCode)}
+		}
+		return p.Result{Status: p.Written, ID: id}
+	}, p.Result{}
 }
 func (a *Adapter) Binding() string { return a.Server + "|" + a.Listen + "|" + a.URL }

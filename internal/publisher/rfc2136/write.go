@@ -17,50 +17,59 @@ func (a *Adapter) Adopt(ctx context.Context, c p.Change) p.Result { return a.app
 func (a *Adapter) Write(ctx context.Context, c p.Change) p.Result { return a.apply(ctx, c, false) }
 
 func (a *Adapter) apply(ctx context.Context, c p.Change, adopt bool) p.Result {
+	send, result := a.Prepare(ctx, c, adopt)
+	if send == nil {
+		return result
+	}
+	return send()
+}
+func (a *Adapter) Prepare(ctx context.Context, c p.Change, adopt bool) (func() p.Result, p.Result) {
 	current, err := a.Read(ctx, c.Host)
 	if err != nil {
-		return p.Result{Status: p.Rejected, Reason: err.Error()}
+		return nil, p.Result{Status: p.Rejected, Reason: err.Error()}
 	}
 	if current.Conflict != "" {
-		return p.Result{Status: p.Conflict, Reason: current.Conflict}
+		return nil, p.Result{Status: p.Conflict, Reason: current.Conflict}
 	}
 	if c.Before.Conflict != "" || c.Before.Pending || !slices.Equal(current.Members, c.Before.Members) {
-		return p.Result{Status: p.Conflict, Reason: "stale DNS observation"}
+		return nil, p.Result{Status: p.Conflict, Reason: "stale DNS observation"}
 	}
 	host := dns.Fqdn(normalize(c.Host))
 	after, err := expected(host, a.zone, current.Members, c, adopt)
 	if err != nil {
-		return p.Result{Status: p.Conflict, Reason: err.Error()}
+		return nil, p.Result{Status: p.Conflict, Reason: err.Error()}
 	}
 	update := a.update(host, current.Members, after)
 	if len(update.Ns) == 0 {
-		return p.Result{Status: p.Rejected, Reason: "empty DNS update"}
+		return nil, p.Result{Status: p.Rejected, Reason: "empty DNS update"}
 	}
-	response, err := a.exchange(ctx, update)
-	if err != nil {
-		return p.Result{Status: p.Unknown, Reason: err.Error()}
-	}
-	reason := fmt.Sprintf("DNS UPDATE rcode %d (%s)", response.Rcode, dns.RcodeToString[response.Rcode])
-	switch response.Rcode {
-	case dns.RcodeSuccess:
-	case dns.RcodeNameError, dns.RcodeNXRrset, dns.RcodeYXDomain, dns.RcodeYXRrset:
-		return p.Result{Status: p.Conflict, Reason: reason}
-	case dns.RcodeRefused, dns.RcodeNotAuth, dns.RcodeNotZone, dns.RcodeFormatError, dns.RcodeNotImplemented:
-		return p.Result{Status: p.Rejected, Reason: reason}
-	default:
-		return p.Result{Status: p.Unknown, Reason: reason}
-	}
-	read, err := a.Read(ctx, host)
-	if err != nil {
-		return p.Result{Status: p.Written, Reason: err.Error()}
-	}
-	if read.Conflict != "" {
-		return p.Result{Status: p.Written, Reason: read.Conflict}
-	}
-	if !slices.Equal(read.Members, after) {
-		return p.Result{Status: p.Written, Reason: "authoritative readback differs from expected DNS members"}
-	}
-	return p.Result{Status: p.Verified, ID: c.Proof}
+	return func() p.Result {
+		response, err := a.exchange(ctx, update)
+		if err != nil {
+			return p.Result{Status: p.Unknown, Reason: err.Error()}
+		}
+		reason := fmt.Sprintf("DNS UPDATE rcode %d (%s)", response.Rcode, dns.RcodeToString[response.Rcode])
+		switch response.Rcode {
+		case dns.RcodeSuccess:
+		case dns.RcodeNameError, dns.RcodeNXRrset, dns.RcodeYXDomain, dns.RcodeYXRrset:
+			return p.Result{Status: p.Conflict, Reason: reason}
+		case dns.RcodeRefused, dns.RcodeNotAuth, dns.RcodeNotZone, dns.RcodeFormatError, dns.RcodeNotImplemented:
+			return p.Result{Status: p.Rejected, Reason: reason}
+		default:
+			return p.Result{Status: p.Unknown, Reason: reason}
+		}
+		read, err := a.Read(ctx, host)
+		if err != nil {
+			return p.Result{Status: p.Written, Reason: err.Error()}
+		}
+		if read.Conflict != "" {
+			return p.Result{Status: p.Written, Reason: read.Conflict}
+		}
+		if !slices.Equal(read.Members, after) {
+			return p.Result{Status: p.Written, Reason: "authoritative readback differs from expected DNS members"}
+		}
+		return p.Result{Status: p.Verified, ID: c.Proof}
+	}, p.Result{}
 }
 
 func expected(host, zone string, before []p.Member, c p.Change, adopt bool) ([]p.Member, error) {
