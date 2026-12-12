@@ -95,6 +95,19 @@ func checkMarkers(v pub.View, keys []string, inventory map[string]Item) (map[str
 		if p.Authorization == "" || !slices.Contains(p.Keys, key) {
 			return nil, "incomplete pending DNS authorization"
 		}
+		// The selected member may change identity or disappear. All other
+		// observed bindings must survive, including manual addresses and
+		// siblings in a TTL-only group. Independent additions and TTL drift
+		// are evaluated by the next plan, not treated as lost ownership.
+		for _, old := range i.Observed.Members {
+			if old.Proof == i.Proof || p.Selected != "" && old.ID == p.Selected {
+				continue
+			}
+			got, ok := byValue[[2]string{old.Type, old.Data}]
+			if !ok || got.Proof != old.Proof || got.ID != old.ID {
+				return nil, "retained DNS member or ownership marker changed during pending update"
+			}
+		}
 		before, after := true, true
 		for _, k := range p.Keys {
 			item := inventory[k]
@@ -232,7 +245,9 @@ func protectMarkers(r *Report, f Platform) {
 		}
 		g := Group(s.Target, s.Host)
 		if s.Action == "adopt" {
-			adopting[g+"/"+s.Type] = true
+			// A backend can switch between IPv4 and IPv6. Retain its prior
+			// addresses until the replacement has an independent proof.
+			adopting[g] = true
 		}
 		if s.Want != nil && s.Type == "CNAME" {
 			alias[g] = slices.ContainsFunc(s.Seen.Members, func(m pub.Member) bool { return m.Type == "A" || m.Type == "AAAA" })
@@ -243,7 +258,7 @@ func protectMarkers(r *Report, f Platform) {
 		g := Group(s.Target, s.Host)
 		if alias[g] && s.Action != "conflict" && (s.Action == "delete" || s.Type == "CNAME" && s.Action == "wait") {
 			s.Action, s.Reason = "conflict", "withdraw addresses separately before creating CNAME; name availability cannot be proven"
-		} else if adopting[g+"/"+s.Type] && (s.Action == "delete" || s.Action == "update" && s.Confirmed != nil && !sameData(*s.Confirmed, *s.Want)) {
+		} else if adopting[g] && (s.Action == "delete" || s.Action == "update" && s.Confirmed != nil && !sameData(*s.Confirmed, *s.Want)) {
 			s.Action, s.Reason = "wait", "retain prior DNS member until explicit adoption"
 		}
 	}
