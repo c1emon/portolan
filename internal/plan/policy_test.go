@@ -36,3 +36,45 @@ func TestIndependentBindingAuthorization(t *testing.T) {
 		})
 	}
 }
+
+func TestRFC2136MergedPolicy(t *testing.T) {
+	invalid := 0
+	f := Platform{
+		Targets:  map[string]Target{"dns": {Type: "rfc2136", Zone: "example.net", View: "internal", Defaults: Options{TTL: &invalid, Record: &Record{Mode: "address", Source: "platform", Addresses: []string{"192.0.2.22"}}}}},
+		Policies: map[string]Policy{"publish": {Mode: "manual", Targets: map[string]Options{"dns": {}}}},
+	}
+	caps := map[string][]string{"dns": {"A", "AAAA", "CNAME"}}
+	if err := f.Validate(caps); err == nil {
+		t.Fatal("invalid inherited TTL accepted")
+	}
+	for _, ttl := range []int{0, 1, 2147483647, 2147483648} {
+		f.Policies["publish"].Targets["dns"] = Options{TTL: &ttl}
+		err := f.Validate(caps)
+		if (err == nil) != (ttl == 1 || ttl == 2147483647) {
+			t.Fatalf("TTL %d: %v", ttl, err)
+		}
+	}
+	ttl := 60
+	proxy := false
+	f.Policies["publish"].Targets["dns"] = Options{TTL: &ttl, Proxied: &proxy}
+	if err := f.Validate(caps); err == nil {
+		t.Fatal("explicit proxied=false accepted")
+	}
+	f.Policies["publish"].Targets["dns"] = Options{TTL: &ttl}
+	var claim Claim
+	claim.Host = "example.net"
+	intents, err := f.Resolve(claim, "publish")
+	if err != nil || len(intents) != 1 || len(intents[0].Values) != 1 || intents[0].Values[0].Data != "192.0.2.22" {
+		t.Fatalf("platform apex: %v, %v", intents, err)
+	}
+	f.Policies["publish"].Targets["dns"] = Options{TTL: &ttl, Record: &Record{Mode: "cname", Target: "edge.example.org"}}
+	if _, err := f.Resolve(claim, "publish"); err == nil {
+		t.Fatal("apex alias accepted")
+	}
+	for _, host := range []string{"outsideexample.net", "_portolan.example.net", "x._portolan.example.net", "_portolan-id.example.net", "x._portolan-id.example.net", "*.example.net"} {
+		claim.Host = host
+		if _, err := f.Resolve(claim, "publish"); err == nil {
+			t.Errorf("accepted invalid host %s", host)
+		}
+	}
+}

@@ -2,6 +2,7 @@ package plan
 
 import (
 	"fmt"
+	"math"
 	"net"
 	"net/netip"
 	"slices"
@@ -10,6 +11,7 @@ import (
 
 	p "github.com/c1emon/portolan/internal/publication"
 	pub "github.com/c1emon/portolan/internal/publisher"
+	"github.com/c1emon/portolan/internal/publisher/rfc2136"
 )
 
 type Record struct {
@@ -145,6 +147,9 @@ func values(t Target, o Options, backends []string) ([]pub.Value, error) {
 	if o.TTL != nil {
 		ttl = *o.TTL
 	}
+	if t.Type == "rfc2136" && (ttl < 1 || ttl > math.MaxInt32) {
+		return nil, fmt.Errorf("RFC 2136 TTL must be between 1 and 2147483647")
+	}
 	proxy := o.Proxied != nil && *o.Proxied
 	if ttl < 1 || t.Type == "cloudflare" && (ttl != 1 && (ttl < 60 || ttl > 86400) || proxy && ttl != 1) || t.Type != "cloudflare" && o.Proxied != nil {
 		return nil, fmt.Errorf("invalid TTL or proxy setting")
@@ -259,6 +264,11 @@ func (f Platform) Resolve(c Claim, name string) ([]Intent, error) {
 		if t.Type != "caddy" && c.Host != t.Zone && !strings.HasSuffix(c.Host, "."+t.Zone) {
 			return nil, fmt.Errorf("name outside target zone")
 		}
+		if t.Type == "rfc2136" {
+			if err := rfc2136.ValidateHost(c.Host, t.Zone); err != nil {
+				return nil, err
+			}
+		}
 		o := Merge(t.Defaults, over)
 		if t.Type == "caddy" && c.Port != 0 {
 			t.Port = c.Port
@@ -269,6 +279,9 @@ func (f Platform) Resolve(c Claim, name string) ([]Intent, error) {
 		}
 		groups := map[string][]pub.Value{}
 		for _, v := range vs {
+			if t.Type == "rfc2136" && c.Host == t.Zone && v.Type == "CNAME" {
+				return nil, fmt.Errorf("RFC 2136 zone apex cannot be a CNAME")
+			}
 			if v.Type == "CNAME" && v.Data == c.Host {
 				return nil, fmt.Errorf("CNAME points to itself")
 			}
