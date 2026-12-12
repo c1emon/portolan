@@ -107,6 +107,7 @@ func Build(in Input) Report {
 	waitingGroups := map[string]string{}
 	groups := map[string]Intent{}
 	currentPolicies := map[Association]string{}
+	dnsAuthority := map[Association]Reference{}
 	conflict := map[string]string{}
 	claims := slices.Clone(in.Claims)
 	slices.SortFunc(claims, func(a, b Claim) int {
@@ -165,6 +166,9 @@ func Build(in Input) Report {
 			if e != nil {
 				hold(c, e.Error(), false)
 				continue
+			}
+			if !in.Waiting[association] {
+				dnsAuthority[association] = in.Platform.dnsReference(c, name)
 			}
 		}
 		if owner == c.Source {
@@ -323,8 +327,31 @@ func Build(in Input) Report {
 		i := expected[k]
 		g := Group(i.Target, i.Host)
 		view, ok := in.Views[g]
-		s := Step{Item: i, Seen: view}
 		markers := in.Platform.Targets[i.Target].Type == "rfc2136"
+		// An authorized policy switch can leave a manual update or withdrawal
+		// queued. Preserve its cleanup authority even if no write takes place.
+		// Refresh only existing associations, leaving the confirmed data and
+		// pending operation (including its original authorization) untouched.
+		if previous, tracked := in.Inventory[k]; markers && tracked && blocked[g] == "" && waitingGroups[g] == "" {
+			refs := slices.Clone(previous.Refs)
+			for n, ref := range refs {
+				a := Association{ref.Source, p.Ref{Object: ref.Object, Parent: ref.Parent, Host: i.Host}}
+				if current, valid := dnsAuthority[a]; valid && current.Entrance(i.Host) == ref.Entrance(i.Host) {
+					refs[n] = current
+				}
+			}
+			if !slices.Equal(previous.Refs, refs) {
+				if i.Want == nil && slices.Equal(i.Refs, previous.Refs) {
+					i.Refs = refs
+				}
+				previous.Refs = refs
+				if report.Recovered == nil {
+					report.Recovered = map[string]Item{}
+				}
+				report.Recovered[k] = previous
+			}
+		}
+		s := Step{Item: i, Seen: view}
 		if markers {
 			s.Scope = in.Scopes[i.Target]
 			options := map[string]Options{}

@@ -62,6 +62,15 @@ func (c Claim) Reference(policy string) Reference {
 	return Reference{Source: c.Source, Object: c.Object, Parent: c.Parent, Policy: policy, Gateway: c.Gateway, Listener: c.Listener, EntranceID: c.EntranceID, Path: c.Path}
 }
 
+func (f Platform) dnsReference(c Claim, policy string) Reference {
+	ref := c.Reference(policy)
+	if c.Backend != "" {
+		ref.Backend, ref.BackendObject = c.Backend, c.BackendObject
+		ref.BackendOwner = f.BackendSources[c.Backend]
+	}
+	return ref
+}
+
 type Intent struct {
 	Target, Host, Type, Mode, DependsOn, Zone, View string
 	Values                                          []pub.Value
@@ -310,9 +319,8 @@ func (f Platform) resolve(c Claim, name string, holdDNS func(string, error)) ([]
 			return nil, err
 		}
 		ref := c.Reference(name)
-		if t.Type == "rfc2136" && c.Backend != "" {
-			ref.Backend, ref.BackendObject = c.Backend, c.BackendObject
-			ref.BackendOwner = f.BackendSources[c.Backend]
+		if t.Type == "rfc2136" {
+			ref = f.dnsReference(c, name)
 		}
 		for typ, set := range groups {
 			out = append(out, Intent{Target: id, Host: c.Host, Type: typ, Mode: pol.Mode, DependsOn: o.DependsOn, Zone: t.Zone, View: t.View, Values: set, Refs: []Reference{ref}})
