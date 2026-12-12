@@ -58,3 +58,42 @@ func TestMarkerApprovalBindsResolvedBackend(t *testing.T) {
 		})
 	}
 }
+
+// A retiring slot carries its previous references. The confirmation must
+// also cover the active backend responsible for shrinking the address set.
+func TestMarkerShrinkBindsCurrentBackend(t *testing.T) {
+	l, a := markerLab(t)
+	independent(l)
+	files := p.Snapshot{Format: p.IndependentFormat, Source: "file", Version: 1, Synced: true, Ready: []p.Declaration{{Ref: p.Ref{Object: host, Host: host}}}, Backends: []p.Backend{{Name: "service", Object: "service", Addresses: []string{"192.0.2.1", "192.0.2.2"}, Port: 443}}}
+	l.accept(files)
+	l.run()
+	if a.writes != 2 {
+		t.Fatal("fixture did not publish both IPv4 addresses")
+	}
+	ttlPolicy(l, "manual", 60)
+	files.Version++
+	files.Backends[0].Addresses = []string{"192.0.2.1"}
+	l.accept(files)
+	deletion := func() string {
+		t.Helper()
+		for _, s := range l.engine.Plan(l.ctx).Steps {
+			if s.Target == "internal" && s.Action == "delete" {
+				return controller.Confirmation(s)
+			}
+		}
+		t.Fatal("missing manual shrink step")
+		return ""
+	}
+	old := deletion()
+	l.accept(p.Snapshot{Format: p.IndependentFormat, Source: "sea", Version: 1, Synced: true, Backends: []p.Backend{{Name: "vip", Object: "gateway/public", Gateway: "gateway/public", Addresses: []string{"192.0.2.1"}, Port: 443}}})
+	files.Version++
+	files.Ready[0].Backend = "vip"
+	l.accept(files)
+	l.restart()
+	if _, err := l.engine.Run(l.ctx, old); err == nil || a.writes != 2 {
+		t.Fatal("stale confirmation removed a member after switching backend")
+	}
+	if _, err := l.engine.Run(l.ctx, deletion()); err != nil || a.writes != 3 || len(a.records[host]) != 1 || a.records[host][0].Data != "192.0.2.1" {
+		t.Fatal("fresh shrink approval failed", err)
+	}
+}

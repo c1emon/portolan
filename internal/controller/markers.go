@@ -20,27 +20,29 @@ func (c *Engine) settle(r plan.Report) error {
 	return c.save()
 }
 
-// A standalone withdrawal needs no live entrance. When a CNAME is being
-// replaced, its removal is the first write of the migration. Bind that
-// decision to all replacement addresses, including their current grants.
-func guardAliasReplacements(r *plan.Report) {
+// Retiring slots carry historical references. Bind removals to the current
+// desired members and their grants as well, including during a backend
+// switch that leaves the surviving addresses unchanged.
+func bindDNSRemovals(r *plan.Report) {
 	for n, old := range r.Steps {
-		if old.Scope == "" || old.Type != "CNAME" || old.Action != "delete" {
+		if old.Scope == "" || old.Action != "delete" {
 			continue
 		}
 		step := &r.Steps[n]
 		h := sha256.New()
 		h.Write([]byte(old.PolicyDigest))
 		for _, next := range r.Steps {
-			if next.Target != old.Target || next.Host != old.Host || next.Want == nil || next.Type == "CNAME" {
+			if next.Target != old.Target || next.Host != old.Host || next.Want == nil {
 				continue
 			}
-			if !dependencies(next, *r) {
+			// Removing the alias starts a migration. A standalone withdrawal
+			// has no replacement and needs no live entrance.
+			if old.Type == "CNAME" && !dependencies(next, *r) {
 				step.Action = "wait"
 				step.Reason = "retain CNAME until replacement entrance is verified: " + next.DependsOn
 				break
 			}
-			if next.Mode == "manual" {
+			if old.Type == "CNAME" && next.Mode == "manual" {
 				step.Mode = "manual"
 			}
 			h.Write([]byte(memberConfirmation(next)))
