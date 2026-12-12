@@ -42,6 +42,14 @@ func bindDNSRemovals(r *plan.Report) {
 				step.Reason = "retain " + old.Type + " until replacement entrance is verified: " + next.DependsOn
 				break
 			}
+			// Addresses can coexist. Wait for the replacement's observed
+			// binding, but not its TTL: a shared TTL change may itself be
+			// waiting for this removal. CNAMEs must be removed first.
+			if old.Type != "CNAME" && (next.MemberID == "" || next.MemberID != next.Proof || next.Confirmed == nil || next.Confirmed.Data != next.Want.Data) {
+				step.Action = "wait"
+				step.Reason = "retain " + old.Type + " until replacement address is verified: " + next.Want.Data
+				break
+			}
 			if next.Mode == "manual" {
 				step.Mode = "manual"
 			}
