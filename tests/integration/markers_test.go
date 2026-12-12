@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http/httptest"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -51,17 +50,7 @@ func (a *markerTarget) Write(_ context.Context, c pub.Change) pub.Result {
 
 func markerLab(t *testing.T) (*lab, *markerTarget) {
 	l := setup(t)
-	if err := l.db.Close(); err != nil {
-		t.Fatal(err)
-	}
-	l.dbpath = filepath.Join(t.TempDir(), "markers.db")
-	v := l.cfg.Platform.Targets["internal"]
-	v.Type = "rfc2136"
-	l.cfg.Platform.Targets["internal"] = v
-	a := &markerTarget{target: l.targets["internal"]}
-	l.ad["internal"] = a
-	l.open()
-	return l, a
+	return l, l.ad["internal"].(*markerTarget)
 }
 
 func manualA(ip string) pub.Member {

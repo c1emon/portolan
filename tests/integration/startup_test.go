@@ -3,11 +3,13 @@ package integration
 import (
 	"context"
 	"errors"
-	"net"
+	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/c1emon/portolan/internal/controller"
+	"github.com/c1emon/portolan/internal/plan"
 	pub "github.com/c1emon/portolan/internal/publisher"
 )
 
@@ -50,51 +52,87 @@ func TestRestartWithOfflineEntrance(t *testing.T) {
 	}
 }
 
-type fileTarget struct {
-	pub.Adapter
-	writes, reads []string
+func TestRetiredTargetState(t *testing.T) {
+	for _, kind := range []string{"managed", "pending", "migration", "binding-only"} {
+		t.Run(kind, func(t *testing.T) {
+			l := setup(t)
+			state := stateOf(t, l)
+			const id = "old-view"
+			state.Bindings[id] = "oxidns|oxidns/device|example.com|private"
+			state.Scopes[id] = "oxidns/device"
+			item := plan.Item{Intent: plan.Intent{Target: id, Host: host, Type: "A"}, RemoteID: "old-record"}
+			switch kind {
+			case "managed":
+				state.Inventory[item.Key()] = item
+			case "pending":
+				delete(state.Bindings, id)
+				item.RemoteID = ""
+				item.Last.Status = pub.Written
+				item.Action = "verify"
+				state.Inventory[item.Key()] = item
+			case "migration":
+				delete(state.Scopes, id)
+				state.Migrations[plan.Group(id, host)] = []plan.Item{item}
+			}
+			if err := l.db.Save("controller", state); err != nil {
+				t.Fatal(err)
+			}
+			engine, err := controller.Open(l.db)
+			if kind != "binding-only" {
+				if engine != nil || err == nil || !strings.Contains(err.Error(), id) || !strings.Contains(err.Error(), "previous version") {
+					t.Fatalf("unexpected startup result %v", err)
+				}
+				if !reflect.DeepEqual(state, stateOf(t, l)) {
+					t.Fatal("rejected state was modified")
+				}
+				for _, a := range l.targets {
+					if a.writes != 0 {
+						t.Fatal("unexpected mutation")
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			l.engine = engine
+			l.configure()
+			l.accept(snap(1, route()))
+			l.run()
+			if l.targets["public"].writes != 1 {
+				t.Fatal("unrelated publisher blocked")
+			}
+			l.cfg.Platform.Targets[id] = l.cfg.Platform.Targets["public"]
+			l.ad[id] = &target{scope: "cloudflare/another-zone", types: l.ad["public"].Types()}
+			if _, err := engine.StartTargets(l.ctx, l.cfg.Platform, l.ad); err == nil || !strings.Contains(err.Error(), id) {
+				t.Fatalf("retired ID rebound: %v", err)
+			}
+			saved := stateOf(t, l)
+			if saved.Bindings[id] != state.Bindings[id] || saved.Scopes[id] != state.Scopes[id] {
+				t.Fatal("historical binding lost")
+			}
+		})
+	}
 }
 
-func (t fileTarget) PhysicalKeys(context.Context) ([]string, error) { return t.writes, nil }
-func (t fileTarget) ReadOnlyKeys() ([]string, error)                { return t.reads, nil }
-func TestFileOwnershipAcrossTargets(t *testing.T) {
+func TestRetiredScopeRejectsOfflineReuse(t *testing.T) {
 	l := setup(t)
-	original := l.ad["internal"]
-	l.cfg.Platform.Targets["secondary"] = l.cfg.Platform.Targets["internal"]
-	secondary := &target{scope: "second-loader", types: original.Types()}
-	l.ad["internal"] = fileTarget{original, []string{"primary", "primary.last-good"}, []string{"manual"}}
-	l.ad["secondary"] = fileTarget{secondary, []string{"second", "second.last-good"}, []string{"manual"}}
-	l.configure() // two readers of manual are allowed.
-	l.ad["secondary"] = fileTarget{secondary, []string{"second", "second.last-good"}, []string{"primary.last-good"}}
-	if err := l.engine.Configure(l.ctx, l.cfg.Platform, l.ad); err == nil {
-		t.Fatal("writer can overwrite a different target's manual rules")
+	state := stateOf(t, l)
+	const id = "old-view"
+	state.Scopes[id] = "oxidns/device"
+	if err := l.db.Save("controller", state); err != nil {
+		t.Fatal(err)
 	}
-	l.ad["secondary"] = fileTarget{secondary, []string{"primary.last-good", "other"}, nil}
-	if err := l.engine.Configure(l.ctx, l.cfg.Platform, l.ad); err == nil {
-		t.Fatal("backup can overwrite a different target's primary file")
+	engine, err := controller.Open(l.db)
+	if err != nil {
+		t.Fatal(err)
 	}
-}
-
-type uncertainPaths struct {
-	pub.Adapter
-	err error
-}
-
-func (f uncertainPaths) PhysicalKeys(context.Context) ([]string, error) { return nil, f.err }
-func TestFailureToResolveReloadAddressAtStartup(t *testing.T) {
-	l := setup(t)
-	l.ad["internal"] = uncertainPaths{l.ad["internal"], &net.DNSError{Err: "temporary failure", Name: "loader.invalid", IsTimeout: true}}
-	waiting, err := l.engine.StartTargets(l.ctx, l.cfg.Platform, l.ad)
-	if err != nil || !slices.Equal(waiting, []string{"internal"}) {
-		t.Fatalf("waiting %v, error %v", waiting, err)
+	l.cfg.Platform.Targets[id] = l.cfg.Platform.Targets["public"]
+	l.ad[id] = offlineTarget{l.ad["public"]}
+	if _, err := engine.StartTargets(l.ctx, l.cfg.Platform, l.ad); err == nil || !strings.Contains(err.Error(), id) {
+		t.Fatalf("offline reuse of retired ID: %v", err)
 	}
-	l.accept(snap(1, route()))
-	l.run()
-	if l.targets["public"].writes == 0 || l.targets["internal"].writes != 0 {
-		t.Fatal("temporary path lookup failure was not isolated")
-	}
-	l.ad["internal"] = uncertainPaths{l.ad["internal"], errors.New("backup overlaps manual rules")}
-	if _, err := l.engine.StartTargets(l.ctx, l.cfg.Platform, l.ad); err == nil {
-		t.Fatal("known path collision accepted")
+	if !reflect.DeepEqual(state, stateOf(t, l)) {
+		t.Fatal("rejected configuration changed persisted state")
 	}
 }

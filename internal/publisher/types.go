@@ -12,7 +12,6 @@ type Value struct {
 type Member struct {
 	ID, Proof string
 	Value
-	ManualOnly bool
 }
 type View struct {
 	Members  []Member
@@ -24,7 +23,7 @@ type Change struct {
 	Host, ID, Proof string
 	Before          View
 	Want            *Value
-	// Approved contains other pending members eligible for a shared reload.
+	// Approved contains the authorized values for an RFC 2136 RRset update.
 	Approved map[string]*Value
 }
 type Outcome string
@@ -46,12 +45,6 @@ type Adapter interface {
 	Types() []string
 	Read(context.Context, string) (View, error)
 	Write(context.Context, Change) Result
-}
-
-// AdoptionVerifier is used by targets that must establish extra ownership
-// evidence during an explicit administrator confirmation.
-type AdoptionVerifier interface {
-	ConfirmAdoption(context.Context, Change) error
 }
 
 // MarkerAdapter adopts a selected manual member by conditionally adding

@@ -69,3 +69,32 @@ func TestRFC2136ConnectionValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestRetiredPublisherPreflight(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "controller.json")
+	for _, tc := range []struct{ connections, want string }{
+		{`{}`, `oxidns removed for targets ["first" "last"]`},
+		{`{"first":{"credentialRef":"UNSET_SECRET"},"edge":{"credentialRef":"UNSET_SECRET"}}`, `oxidns removed for targets ["first" "last"]`},
+		{`{"first":{"manualZones":["sensitive"]}}`, `unknown field "manualZones"`},
+		{`{"first":{"username":"sensitive"}}`, `unknown field "username"`},
+	} {
+		doc := `{"platform":{"targets":{"last":{"type":"oxidns"},"edge":{"type":"caddy"},"first":{"type":"oxidns"},"bad":{"type":"unknown"}}},"connections":` + tc.connections + `}`
+		if err := os.WriteFile(path, []byte(doc), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var cfg Controller
+		err := Read(path, &cfg)
+		if err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "sensitive") {
+			t.Fatal("wrong or unsafe preflight diagnosis")
+		}
+		if strings.HasPrefix(tc.want, "oxidns") {
+			_, a := cfg.Adapters()
+			_, b := cfg.Tokens()
+			for _, e := range []error{a, b} {
+				if e == nil || !strings.Contains(e.Error(), tc.want) {
+					t.Fatal("preflight skipped")
+				}
+			}
+		}
+	}
+}

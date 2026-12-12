@@ -2,11 +2,8 @@ package controller
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"maps"
-	"net"
-	"os"
 	"reflect"
 	"slices"
 	"strings"
@@ -40,10 +37,18 @@ func (c *Engine) configure(ctx context.Context, f plan.Platform, ad map[string]p
 	if err := f.Validate(caps); err != nil {
 		return nil, err
 	}
+	// A retired ID cannot be reused even when the new target is offline.
+	c.mu.Lock()
+	for id := range f.Targets {
+		if c.state.retiredTarget(id) {
+			c.mu.Unlock()
+			return nil, fmt.Errorf("target %q belongs to the removed oxidns publisher; use a new ID", id)
+		}
+	}
+	c.mu.Unlock()
 	scopes := map[string]string{}
 	bindings := map[string]string{}
 	writers := map[string]string{}
-	readers := map[string]string{}
 	blocked := map[string]bool{}
 	var offline []string
 	for id, a := range ad {
@@ -62,28 +67,10 @@ func (c *Engine) configure(ctx context.Context, f plan.Platform, ad map[string]p
 		}
 		scopes[id] = scope
 		bindings[id] = targetBinding(target, a, scope)
-		writes, reads, err := fileKeys(ctx, a)
-		if err != nil {
-			if !starting || !unavailable(err) {
-				return nil, fmt.Errorf("cannot confirm physical scope for %s: %w", id, err)
-			}
-			blocked[target.Type] = true
-			offline = append(offline, id)
+		if prior := writers[scope]; prior != "" {
+			return nil, fmt.Errorf("overlapping target scopes %s and %s", prior, id)
 		}
-		for _, k := range append(writes, scope) {
-			if prior := writers[k]; prior != "" && prior != id {
-				return nil, fmt.Errorf("overlapping target scopes %s and %s", prior, id)
-			}
-			writers[k] = id
-		}
-		for _, k := range reads {
-			readers[k] = id
-		}
-	}
-	for k, r := range readers {
-		if w := writers[k]; w != "" {
-			return nil, fmt.Errorf("write path for %s overlaps manual rules for %s", w, r)
-		}
+		writers[scope] = id
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -162,24 +149,4 @@ func targetBinding(t plan.Target, a pub.Adapter, scope string) string {
 		parts = append(parts, b.Binding())
 	}
 	return strings.Join(parts, "|")
-}
-
-func fileKeys(ctx context.Context, a pub.Adapter) (writes, reads []string, err error) {
-	if b, ok := a.(interface {
-		PhysicalKeys(context.Context) ([]string, error)
-	}); ok {
-		writes, err = b.PhysicalKeys(ctx)
-		if err != nil {
-			return
-		}
-	}
-	if b, ok := a.(interface{ ReadOnlyKeys() ([]string, error) }); ok {
-		reads, err = b.ReadOnlyKeys()
-	}
-	return
-}
-
-func unavailable(err error) bool {
-	var networkError net.Error
-	return errors.As(err, &networkError) || errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission)
 }

@@ -8,6 +8,7 @@ import (
 	"log"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -43,7 +44,45 @@ type Engine struct {
 
 func Open(db store.DB) (*Engine, error) {
 	c := &Engine{db: db, state: State{PreviousOwners: map[string]string{}, Sources: map[string]Source{}, Inventory: map[string]plan.Item{}, Owners: map[string]string{}, Scopes: map[string]string{}, Bindings: map[string]string{}, Migrations: map[string][]plan.Item{}}}
-	return c, db.Load("controller", &c.state)
+	if err := db.Load("controller", &c.state); err != nil {
+		return nil, err
+	}
+	if err := c.state.checkRetiredTargets(); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+func (s State) retiredTarget(id string) bool {
+	return strings.HasPrefix(s.Bindings[id], "oxidns|") || strings.HasPrefix(s.Scopes[id], "oxidns/")
+}
+
+// Check before any target probes or reconciliation. Preserve idle bindings
+// so that a new publisher cannot inherit the old target ID.
+func (s State) checkRetiredTargets() error {
+	check := func(id string) error {
+		if s.retiredTarget(id) {
+			return fmt.Errorf("removed oxidns target %q has unfinished work: use the previous version to verify ownership and retire it before upgrading", id)
+		}
+		return nil
+	}
+	for _, item := range s.Inventory {
+		if err := check(item.Target); err != nil {
+			return err
+		}
+	}
+	for group, items := range s.Migrations {
+		id, _, _ := strings.Cut(group, "/")
+		if err := check(id); err != nil {
+			return err
+		}
+		for _, item := range items {
+			if err := check(item.Target); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 func (c *Engine) save() error {
 	if c.storageErr == nil {
@@ -304,18 +343,6 @@ func (c *Engine) Adopt(ctx context.Context, token string) error {
 			}
 			return nil
 		}
-		verifier, verifiesReload := c.adapters[s.Target].(pub.AdoptionVerifier)
-		for _, m := range s.Seen.Members {
-			if m.ID == s.MemberID && (m.ManualOnly || c.platform.Targets[s.Target].Type == "oxidns" && (s.Seen.Pending && !verifiesReload || m.Value != *s.Want)) {
-				return fmt.Errorf("manual rule migration pending")
-			}
-		}
-		if verifiesReload {
-			change := pub.Change{Host: s.Host, ID: s.MemberID, Before: s.Seen, Want: s.Want}
-			if err := verifier.ConfirmAdoption(ctx, change); err != nil {
-				return err
-			}
-		}
 		i := s.Item
 		i.RemoteID = s.MemberID
 		i.Proof = ""
@@ -349,30 +376,6 @@ func executable(action string) bool {
 	default:
 		return false
 	}
-}
-
-func approvedMembers(selected plan.Step, r plan.Report) map[string]*pub.Value {
-	allowed := map[string]*pub.Value{}
-	for _, s := range r.Steps {
-		if selected.Scope != "" {
-			if selected.RRset != "" && s.RRset == selected.RRset && s.GroupToken != "" && s.GroupToken == selected.GroupToken && dependencies(s, r) {
-				allowed[s.Proof] = s.Want
-			}
-			continue
-		}
-		if s.Target != selected.Target || s.Key() != selected.Key() && (s.Mode != "auto" || !dependencies(s, r)) {
-			continue
-		}
-		if s.Action != "none" && !executable(s.Action) {
-			continue
-		}
-		for _, id := range []string{s.MemberID, s.RemoteID, s.Proof} {
-			if id != "" {
-				allowed[id] = s.Want
-			}
-		}
-	}
-	return allowed
 }
 
 // Recalculate before each mutation. Releasing the lock between steps lets new
@@ -506,7 +509,7 @@ func (c *Engine) run(ctx context.Context, confirmation string, refresh func()) (
 					c.mu.Unlock()
 					return r, e
 				}
-				result := c.adapters[i.Target].Write(ctx, pub.Change{Host: i.Host, ID: s.MemberID, Proof: i.Proof, Before: s.Seen, Want: i.Want, Approved: approvedMembers(s, r)})
+				result := c.adapters[i.Target].Write(ctx, pub.Change{Host: i.Host, ID: s.MemberID, Proof: i.Proof, Before: s.Seen, Want: i.Want})
 				i.Last = result
 				if result.ID != "" {
 					i.RemoteID = result.ID

@@ -57,4 +57,4 @@ Traefik File Provider 面向 Traefik 动态配置，使用文件系统通知，�
 | File 引用 Sea Gateway，随后删除 Sea 最后一条受管 HTTPRoute 并更换 Gateway VIP | 仅撤销对应路由的发布，File 域名随 VIP 更新 |
 | File 请求引用未获授权的后端 | Controller 报告该条并保护已有发布，其余合法条目继续处理 |
 
-Sea 首条链路仍从集群读取已接受的 HTTPRoute 和实际 VIP。由 Flux 部署到集群的同一条路由继续由 K3s Agent 采集；Git Provider 读取单独的 Portolan 声明目录。Publisher 生成的 OxiDNS 等目标文件应放在来源路径之外。
+Sea 首条链路仍从集群读取已接受的 HTTPRoute 和实际 VIP。由 Flux 部署到集群的同一条路由继续由 K3s Agent 采集；Git Provider 读取单独的 Portolan 声明目录。
