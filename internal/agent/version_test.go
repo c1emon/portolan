@@ -67,6 +67,7 @@ func TestConfirmationUnknownUntilReceiptAndStableAcrossRestart(t *testing.T) {
 	}
 	s := p.Snapshot{Source: "nacos", Version: 7, Synced: true, Format: p.IndependentFormat}
 	db := open()
+	s.Complete()
 	if err := db.Save("snapshot", s); err != nil {
 		t.Fatal(err)
 	}
@@ -128,6 +129,7 @@ func TestConfirmationWriteFailureIsExplicitAndReplayable(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A prepared snapshot can be replayed without writing it before the request.
+	s.Complete()
 	if err := db.Save("snapshot", s); err != nil {
 		t.Fatal(err)
 	}

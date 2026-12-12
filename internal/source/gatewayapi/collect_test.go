@@ -22,7 +22,7 @@ func fixture() Cluster {
 	r.Spec.Hostnames = []gw.Hostname{"a.example.com", "b.example.com", "*.example.com"}
 	r.Spec.ParentRefs = []gw.ParentReference{ref}
 	r.Status.Parents = []gw.RouteParentStatus{{ParentRef: ref, ControllerName: "example.com/controller", Conditions: []meta.Condition{{Type: "Accepted", Status: "True", ObservedGeneration: 2}}}}
-	return Cluster{Routes: []gw.HTTPRoute{r}, Gateways: map[string]*gw.Gateway{"gw/public": g}, Classes: map[string]*gw.GatewayClass{"class": {Spec: gw.GatewayClassSpec{ControllerName: "example.com/controller"}}}, Namespaces: map[string]*core.Namespace{"apps": ns}}
+	return Cluster{GatewayBackends: map[string]string{"vip": "gw/public"}, Routes: []gw.HTTPRoute{r}, Gateways: map[string]*gw.Gateway{"gw/public": g}, Classes: map[string]*gw.GatewayClass{"class": {Spec: gw.GatewayClassSpec{ControllerName: "example.com/controller"}}}, Namespaces: map[string]*core.Namespace{"apps": ns}}
 }
 func TestAssociations(t *testing.T) {
 	c := fixture()
@@ -37,7 +37,7 @@ func TestAssociations(t *testing.T) {
 	r := &c.Routes[0]
 	g := c.Gateways["gw/public"]
 	g.Status.Addresses[0].Value = "2001:db8::2"
-	if !slices.Equal(c.Collect("sea").Ready[1].Addresses, []string{"2001:db8::2"}) {
+	if !slices.Equal(c.Collect("sea").Backends[0].Addresses, []string{"2001:db8::2"}) {
 		t.Fatal("VIP not refreshed")
 	}
 	r.Generation++
@@ -70,7 +70,7 @@ func TestAssociations(t *testing.T) {
 }
 func TestScope(t *testing.T) {
 	c := fixture()
-	r := Reader{Source: "sea", Core: fake.NewSimpleClientset(c.Namespaces["apps"]), Gateway: gwfake.NewSimpleClientset(&c.Routes[0], &gw.GatewayClass{ObjectMeta: meta.ObjectMeta{Name: "class"}, Spec: c.Classes["class"].Spec})}
+	r := Reader{GatewayBackends: c.GatewayBackends, Source: "sea", Core: fake.NewSimpleClientset(c.Namespaces["apps"]), Gateway: gwfake.NewSimpleClientset(&c.Routes[0], &gw.GatewayClass{ObjectMeta: meta.ObjectMeta{Name: "class"}, Spec: c.Classes["class"].Spec})}
 	_, err := r.Gateway.GatewayV1().Gateways("gw").Create(context.Background(), c.Gateways["gw/public"], meta.CreateOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -130,7 +130,7 @@ func TestRecreatedGatewayResumesWithCurrentProgrammedStatus(t *testing.T) {
 	}
 	g.Status.Conditions[0].ObservedGeneration = g.Generation
 	s = c.Collect("sea")
-	if len(s.Waiting) != 0 || len(s.Ready) != 2 || !slices.Equal(s.Ready[0].Addresses, []string{"192.0.2.35"}) {
+	if len(s.Waiting) != 0 || len(s.Ready) != 2 || !slices.Equal(s.Backends[0].Addresses, []string{"192.0.2.35"}) {
 		t.Fatalf("replacement remained pending: %+v", s)
 	}
 }

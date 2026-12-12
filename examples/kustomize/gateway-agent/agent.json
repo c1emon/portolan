@@ -4,5 +4,5 @@
   "controller": "https://portolan.example.com:9080",
   "credentialRef": "PORTOLAN_SEA_TOKEN",
   "database": "/data/sea-agent.db",
-  "namespaces": ["fxep"]
+  "gatewayBackends":{"sea-gateway":"gateway/public"}, "namespaces": ["fxep"]
 }

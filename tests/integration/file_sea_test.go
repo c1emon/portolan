@@ -29,7 +29,7 @@ func TestFileTransferRetainsGatewayAfterLastRouteExits(t *testing.T) {
 	l := setup(t)
 	independent(l)
 	api := &controller.API{Engine: l.engine}
-	api.SetTokens(map[string]string{"sea-token": "sea", "file-token": "file"})
+	setTokens(l, api, map[string]string{"sea-token": "sea", "file-token": "file"})
 	server := httptest.NewServer(api)
 	defer server.Close()
 	reporter := func(source string) agent.Reporter {
@@ -208,7 +208,7 @@ func TestExampleAssembly(t *testing.T) {
 				}
 
 				route, gateway, class := seaObjects(t)
-				cluster := gatewayapi.Cluster{Routes: []gw.HTTPRoute{*route}, Gateways: map[string]*gw.Gateway{"gateway/public": gateway}, Classes: map[string]*gw.GatewayClass{"class": class}, Namespaces: map[string]*core.Namespace{route.Namespace: {}}}
+				cluster := gatewayapi.Cluster{GatewayBackends: map[string]string{"sea-gateway": "gateway/public"}, Routes: []gw.HTTPRoute{*route}, Gateways: map[string]*gw.Gateway{"gateway/public": gateway}, Classes: map[string]*gw.GatewayClass{"class": class}, Namespaces: map[string]*core.Namespace{route.Namespace: {}}}
 				addresses := map[string]string{host: "192.0.2.1"}
 				if source == "file" {
 					var agentCfg config.Agent

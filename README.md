@@ -65,6 +65,8 @@ To connect a live environment, choose a source guide. The Controller, Agents, an
 | Local YAML file | [File and Sea](examples/file/README.md) shows how to define a static backend, reference a Gateway from another source, and transfer hostname ownership. |
 | Nacos 3.x | [Nacos source](examples/nacos/README.md) covers configuration coordinates, read credentials, source permissions, and diagnostic logs. |
 
+Upgrade the Agent, Controller and CLI together. Format 3 requires explicit collections, independent backend grants and a nonempty Gateway mapping. Back up state and follow the [migration procedure](docs/publisher-contract.md#协同升级与退役) before changing versions.
+
 For Sea, configure the target addresses and credentials as described in the guide. Set the publication policy's `mode` to `manual` if you want to review changes before applying them. Start the Controller and Agent in separate terminals.
 
 ```sh

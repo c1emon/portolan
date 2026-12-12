@@ -9,6 +9,7 @@ import (
 	"github.com/c1emon/portolan/internal/controller"
 	"github.com/c1emon/portolan/internal/plan"
 	p "github.com/c1emon/portolan/internal/publication"
+	"github.com/c1emon/portolan/internal/store"
 )
 
 func independent(l *lab) {
@@ -100,8 +101,13 @@ func TestLegacyEntranceMigrationAtomicAndRestart(t *testing.T) {
 	original := stateOf(t, l)
 	old := plan.Logical(plan.Claim{Source: "sea", Declaration: d})
 	entry := (plan.Reference{EntranceID: "edge"}).Entrance(host)
+	delete(original.Owners, entry)
 	original.Owners[old], original.PreviousOwners[old] = "sea", "original-owner"
 	var pendingKey string
+	for k, item := range original.Inventory {
+		item.Refs[0].EntranceID = ""
+		original.Inventory[k] = item
+	}
 	for k, item := range original.Inventory {
 		pendingKey = k
 		item.Action = "update"
@@ -112,7 +118,16 @@ func TestLegacyEntranceMigrationAtomicAndRestart(t *testing.T) {
 	if err := l.db.Save("controller", original); err != nil {
 		t.Fatal(err)
 	}
-	l.restart()
+	l.db.Close()
+	var err error
+	l.db, err = store.Open(l.dbpath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.engine, err = controller.Open(l.db)
+	if err != nil {
+		t.Fatal(err)
+	}
 	writes := l.targets["edge"].writes
 	l.cfg.Platform.Bindings[0].Entrance = "edge"
 	b := l.cfg.Platform.Bindings[0]

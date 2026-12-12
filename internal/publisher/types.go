@@ -53,3 +53,9 @@ type MarkerAdapter interface {
 	Adapter
 	Adopt(context.Context, Change) Result
 }
+
+// Preparer performs all potentially blocking reads before authorization.
+// The returned closure sends the prepared conditional mutation exactly once.
+type Preparer interface {
+	Prepare(context.Context, Change, bool) (func() Result, Result)
+}

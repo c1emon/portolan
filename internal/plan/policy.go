@@ -50,19 +50,21 @@ type Platform struct {
 type Claim struct {
 	Source        string
 	BackendObject string
+	Version       string
 	p.Declaration
 }
 type Reference struct {
+	Version                                                             string
 	Source, Object, Parent, Policy, Gateway, Listener, EntranceID, Path string
 	Backend, BackendObject                                              string        `json:",omitempty"`
 	BackendOwner                                                        BackendSource `json:",omitzero"`
 }
 
 func (c Claim) Reference(policy string) Reference {
-	return Reference{Source: c.Source, Object: c.Object, Parent: c.Parent, Policy: policy, Gateway: c.Gateway, Listener: c.Listener, EntranceID: c.EntranceID, Path: c.Path}
+	return Reference{Version: c.Version, Source: c.Source, Object: c.Object, Parent: c.Parent, Policy: policy, Gateway: c.Gateway, Listener: c.Listener, EntranceID: c.EntranceID, Path: c.Path}
 }
 
-func (f Platform) dnsReference(c Claim, policy string) Reference {
+func (f Platform) Reference(c Claim, policy string) Reference {
 	ref := c.Reference(policy)
 	if c.Backend != "" {
 		ref.Backend, ref.BackendObject = c.Backend, c.BackendObject
@@ -120,12 +122,8 @@ func (f Platform) Select(c Claim) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	// Legacy claims carry their own addresses. Independent claims must pass
-	// the reference grant even while their authorized observation is pending.
-	if c.Backend != "" || len(c.Addresses) == 0 {
-		if _, err := b.SelectBackend(c.Backend); err != nil {
-			return "", err
-		}
+	if _, err := b.SelectBackend(c.Backend); err != nil {
+		return "", err
 	}
 	name := c.Policy
 	if name == "" {
@@ -208,6 +206,9 @@ func (f Platform) Validate(caps map[string][]string) error {
 		if !p.Host(name) || pol.Mode != "auto" && pol.Mode != "manual" {
 			return fmt.Errorf("invalid policy %s", name)
 		}
+		if !pol.Retired && len(pol.Targets) == 0 {
+			return fmt.Errorf("policy %s requires non-empty targets", name)
+		}
 		for id, over := range pol.Targets {
 			t, ok := f.Targets[id]
 			if !ok {
@@ -242,21 +243,18 @@ func (f Platform) Validate(caps map[string][]string) error {
 			return fmt.Errorf("duplicate binding for %s/%s/%s", b.Source, b.Gateway, b.Listener)
 		}
 		seen[key] = true
-		if !p.Host(b.Source) || (b.Gateway == "") != (b.Listener == "") || (b.Gateway != "" && !p.GatewayRef(b.Gateway)) || (b.Entrance != "" && !p.Host(b.Entrance)) || (b.Gateway == "" && b.Entrance == "") {
+		if !p.Host(b.Source) || (b.Gateway == "") != (b.Listener == "") || (b.Gateway != "" && !p.GatewayRef(b.Gateway)) || !p.Host(b.Entrance) {
 			return fmt.Errorf("invalid entrance binding for %s", b.Source)
 		}
-		if b.DefaultBackend != "" || b.AllowedBackends != nil || b.Gateway == "" {
-			if _, err := b.SelectBackend(""); err != nil {
-				return fmt.Errorf("binding %s: default %w", b.Source, err)
-			}
-			for _, id := range b.AllowedBackends {
-				if _, ok := f.BackendSources[id]; !ok {
-					return fmt.Errorf("binding %s references unknown backend %s", b.Source, id)
-				}
+		if _, err := b.SelectBackend(""); err != nil {
+			return fmt.Errorf("binding %s: default %w", b.Source, err)
+		}
+		for _, id := range b.AllowedBackends {
+			if _, ok := f.BackendSources[id]; !ok {
+				return fmt.Errorf("binding %s references unknown backend %s", b.Source, id)
 			}
 		}
-		// Legacy gateway bindings could grant a default without listing policies.
-		if (b.Entrance != "" || b.AllowedBackends != nil) && !slices.Contains(b.AllowedPolicies, b.DefaultPolicy) {
+		if !slices.Contains(b.AllowedPolicies, b.DefaultPolicy) {
 			return fmt.Errorf("binding %s: default policy not authorized", b.Source)
 		}
 		for _, name := range append(slices.Clone(b.AllowedPolicies), b.DefaultPolicy) {
@@ -269,7 +267,7 @@ func (f Platform) Validate(caps map[string][]string) error {
 }
 func (f Platform) Resolve(c Claim, name string) ([]Intent, error) {
 	// Ownership transfer requires every destination target to be valid.
-	return f.resolve(c, name, nil)
+	return f.ResolveTargets(c, name, nil)
 }
 
 func targetGroups(c Claim, t Target, o Options) (map[string][]pub.Value, error) {
@@ -301,7 +299,9 @@ func targetGroups(c Claim, t Target, o Options) (map[string][]pub.Value, error) 
 	return groups, nil
 }
 
-func (f Platform) resolve(c Claim, name string, holdDNS func(string, error)) ([]Intent, error) {
+// ResolveTargets isolates an invalid RFC 2136 owner when the caller can
+// hold that target without discarding the other authorized intents.
+func (f Platform) ResolveTargets(c Claim, name string, holdDNS func(string, error)) ([]Intent, error) {
 	pol := f.Policies[name]
 	if pol.Retired {
 		return nil, nil
@@ -318,10 +318,7 @@ func (f Platform) resolve(c Claim, name string, holdDNS func(string, error)) ([]
 			}
 			return nil, err
 		}
-		ref := c.Reference(name)
-		if t.Type == "rfc2136" {
-			ref = f.dnsReference(c, name)
-		}
+		ref := f.Reference(c, name)
 		for typ, set := range groups {
 			out = append(out, Intent{Target: id, Host: c.Host, Type: typ, Mode: pol.Mode, DependsOn: o.DependsOn, Zone: t.Zone, View: t.View, Values: set, Refs: []Reference{ref}})
 		}

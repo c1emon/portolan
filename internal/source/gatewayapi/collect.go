@@ -91,14 +91,12 @@ func gatewayAddresses(g *gw.Gateway) ([]string, string) {
 func (c Cluster) Collect(source string) p.Snapshot {
 	s := p.Snapshot{Source: source, Synced: true}
 	byGateway := make(map[string]string, len(c.GatewayBackends))
-	if c.GatewayBackends != nil {
-		s.Format = p.IndependentFormat
-		for _, id := range slices.Sorted(maps.Keys(c.GatewayBackends)) {
-			gateway := c.GatewayBackends[id]
-			byGateway[gateway] = id
-			ips, reason := gatewayAddresses(c.Gateways[gateway])
-			s.Backends = append(s.Backends, p.Backend{Name: id, Object: gateway, Gateway: gateway, Addresses: ips, Reason: reason})
-		}
+	s.Format = p.IndependentFormat
+	for _, id := range slices.Sorted(maps.Keys(c.GatewayBackends)) {
+		gateway := c.GatewayBackends[id]
+		byGateway[gateway] = id
+		ips, reason := gatewayAddresses(c.Gateways[gateway])
+		s.Backends = append(s.Backends, p.Backend{Name: id, Object: gateway, Gateway: gateway, Addresses: ips, Reason: reason})
 	}
 	for _, r := range c.Routes {
 		if r.Annotations[Publish] != "true" {
@@ -145,11 +143,6 @@ func (c Cluster) Collect(source string) p.Snapshot {
 				wait(base, "awaiting current acceptance")
 				continue
 			}
-			var ips []string
-			var addressReason string
-			if c.GatewayBackends == nil {
-				ips, addressReason = gatewayAddresses(g)
-			}
 			for _, h := range r.Spec.Hostnames {
 				host := string(h)
 				if !p.Host(host) {
@@ -172,15 +165,12 @@ func (c Cluster) Collect(source string) p.Snapshot {
 					wait(candidate, "listener unconfirmed")
 					continue
 				}
-				if c.GatewayBackends != nil && byGateway[key] == "" {
+				if byGateway[key] == "" {
 					wait(candidate, "gateway has no configured backend ID")
 					continue
 				}
-				if addressReason != "" {
-					wait(candidate, addressReason)
-					continue
-				}
-				s.Ready = append(s.Ready, p.Declaration{Ref: candidate, Backend: byGateway[key], Gateway: key, Listener: string(matches[0].Name), Policy: r.Annotations[Policy], Addresses: ips})
+
+				s.Ready = append(s.Ready, p.Declaration{Ref: candidate, Backend: byGateway[key], Gateway: key, Listener: string(matches[0].Name), Policy: r.Annotations[Policy]})
 			}
 		}
 	}

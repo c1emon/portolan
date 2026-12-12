@@ -24,15 +24,21 @@ func (c *Engine) settle(r plan.Report) error {
 // desired members and their grants as well, including during a backend
 // switch that leaves the surviving addresses unchanged.
 func bindDNSRemovals(r *plan.Report) {
+	unsafe := map[string]bool{}
+	for _, s := range r.Steps {
+		if s.Want == nil && s.Action != "delete" && s.Action != "forget" {
+			unsafe[plan.Group(s.Target, s.Host)] = true
+		}
+	}
 	for n, old := range r.Steps {
-		if old.Scope == "" || old.Action != "delete" {
+		if old.Type == "SNI" || old.Action != "delete" {
 			continue
 		}
 		step := &r.Steps[n]
 		h := sha256.New()
 		h.Write([]byte(old.PolicyDigest))
 		for _, next := range r.Steps {
-			if next.Target != old.Target || next.Host != old.Host || next.Want == nil {
+			if next.Alternative || next.Target != old.Target || next.Host != old.Host || next.Want == nil {
 				continue
 			}
 			// A replacement can span address families or shrink an RRset.
@@ -45,7 +51,16 @@ func bindDNSRemovals(r *plan.Report) {
 			// Addresses can coexist. Wait for the replacement's observed
 			// binding, but not its TTL: a shared TTL change may itself be
 			// waiting for this removal. CNAMEs must be removed first.
-			if old.Type != "CNAME" && (next.MemberID == "" || next.MemberID != next.Proof || next.Confirmed == nil || next.Confirmed.Data != next.Want.Data) {
+			exclusive := (old.Type == "CNAME") != (next.Type == "CNAME")
+			if exclusive && unsafe[plan.Group(old.Target, old.Host)] {
+				step.Action, step.Reason = "wait", "verify all exiting members before exclusive migration"
+				break
+			}
+			verified := next.Action == "none"
+			if old.Scope != "" {
+				verified = next.MemberID != "" && next.MemberID == next.Proof && next.Confirmed != nil && next.Confirmed.Data == next.Want.Data
+			}
+			if exclusive && (next.Action == "conflict" || next.Action == "adopt" || next.Action == "wait" && next.Reason != "awaiting removal of incompatible type") || !exclusive && !verified {
 				step.Action = "wait"
 				step.Reason = "retain " + old.Type + " until replacement address is verified: " + next.Want.Data
 				break
@@ -131,7 +146,7 @@ func prepareDNS(s plan.Step, keys []string) (plan.Item, error) {
 // Persist the precise authorization and both possible observations before
 // dispatch. A receipt without verified readback leaves the images intact.
 func (c *Engine) mutateDNS(ctx context.Context, s plan.Step, r plan.Report) (pub.Result, error) {
-	adapter, ok := c.adapters[s.Target].(pub.MarkerAdapter)
+	_, ok := c.adapters[s.Target].(pub.MarkerAdapter)
 	if !ok {
 		return pub.Result{}, fmt.Errorf("target %s lacks DNS ownership support", s.Target)
 	}
@@ -163,18 +178,18 @@ func (c *Engine) mutateDNS(ctx context.Context, s plan.Step, r plan.Report) (pub
 		}
 		pending[item.Key()] = item
 	}
+	i := pending[s.Key()]
+	approved[i.Proof] = i.PendingWrite.After
+	change := pub.Change{Host: i.Host, ID: s.MemberID, Proof: i.Proof, Before: s.Seen, Want: i.PendingWrite.After, Approved: approved}
+	send, result := c.prepare(ctx, s, change)
+	if send == nil {
+		return result, nil
+	}
 	maps.Copy(c.state.Inventory, pending)
 	if err := c.save(); err != nil {
 		return pub.Result{}, err
 	}
-	i := pending[s.Key()]
-	approved[i.Proof] = i.PendingWrite.After
-	change := pub.Change{Host: i.Host, ID: s.MemberID, Proof: i.Proof, Before: s.Seen, Want: i.PendingWrite.After, Approved: approved}
-	send := adapter.Write
-	if s.Action == "adopt" {
-		send = adapter.Adopt
-	}
-	result := send(ctx, change)
+	result = send()
 	for key, item := range pending {
 		item.Last = result
 		switch result.Status {
@@ -189,7 +204,11 @@ func (c *Engine) mutateDNS(ctx context.Context, s plan.Step, r plan.Report) (pub
 			item.Absent = item.Confirmed == nil
 			item.PendingWrite = nil
 		}
-		c.state.Inventory[key] = item
+		if result.Status == pub.Verified && item.Absent {
+			delete(c.state.Inventory, key)
+		} else {
+			c.state.Inventory[key] = item
+		}
 	}
 	return result, c.save()
 }

@@ -7,7 +7,7 @@ import (
 )
 
 func TestRoundTrip(t *testing.T) {
-	s := Snapshot{Source: "sea", Version: 1, Synced: true, Ready: []Declaration{{Ref: Ref{"app/site", "gw/public:https", "site.example"}, Gateway: "gw/public", Listener: "https", Addresses: []string{"192.0.2.1"}}}, Waiting: []Pending{{Ref{"app/other", "gw/public:https", ""}, "awaiting acceptance"}}}
+	s := Snapshot{Format: IndependentFormat, Source: "sea", Version: 1, Synced: true, Ready: []Declaration{{Ref: Ref{"app/site", "gw/public:https", "site.example"}, Gateway: "gw/public", Listener: "https", Backend: "vip"}}, Waiting: []Pending{{Ref{"app/other", "gw/public:https", ""}, "awaiting acceptance"}}}
 	b, e := json.Marshal(s)
 	var got Snapshot
 	if e != nil || json.Unmarshal(b, &got) != nil || got.Validate() != nil || !reflect.DeepEqual(s, got) {
@@ -21,7 +21,7 @@ func TestSnapshotFormats(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, edit := range []func(*Snapshot){
-		func(s *Snapshot) { s.Format = 3 },
+		func(s *Snapshot) { s.Format = 2 },
 		func(s *Snapshot) { s.Format = 0 },
 		func(s *Snapshot) { s.Ready[0].EntranceID = "other" },
 		func(s *Snapshot) { s.Ready[0].Port = 22 },

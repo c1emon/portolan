@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"reflect"
+	"regexp"
 	"strings"
 
 	p "github.com/c1emon/portolan/internal/publication"
@@ -38,16 +39,24 @@ type ReportState struct {
 	Confirmed uint64 // Last durably recorded 204; zero for a new or legacy database.
 }
 
-func (r Reporter) State(source string) (ReportState, error) {
-	var last struct {
-		Source  string
-		Version uint64
-	}
+func (r Reporter) previous(source string) (p.Snapshot, error) {
+	var last p.Snapshot
 	if err := r.DB.Load("snapshot", &last); err != nil {
-		return ReportState{}, errors.New("cannot read persisted snapshot")
+		return last, errors.New("cannot read persisted snapshot")
 	}
 	if last.Source != "" && last.Source != source {
-		return ReportState{}, errors.New("agent database belongs to another source")
+		return last, errors.New("agent database belongs to another source")
+	}
+	if !reflect.DeepEqual(last, p.Snapshot{}) && (last.Validate() != nil || last.Ready == nil || last.Waiting == nil || last.Backends == nil) {
+		return last, errors.New("incompatible agent database")
+	}
+	return last, nil
+}
+
+func (r Reporter) State(source string) (ReportState, error) {
+	last, err := r.previous(source)
+	if err != nil {
+		return ReportState{}, err
 	}
 	st := ReportState{Attempted: last.Version}
 	if err := r.DB.Load("confirmedVersion", &st.Confirmed); err != nil {
@@ -100,6 +109,8 @@ func (r Reporter) ReportVersion(ctx context.Context, s p.Snapshot) (uint64, erro
 	return version, nil
 }
 
+var declarationError = regexp.MustCompile(`^invalid (Ready |independent )?declaration at index [0-9]{1,7}$`)
+
 func receiptError(resp *http.Response) error {
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		return fmt.Errorf("%w: %w: HTTP %d", ErrNotAccepted, ErrUnauthorized, resp.StatusCode)
@@ -110,8 +121,12 @@ func receiptError(resp *http.Response) error {
 		if err != nil {
 			return fmt.Errorf("%w: HTTP %d (unreadable rejection detail)", ErrNotAccepted, resp.StatusCode)
 		}
-		switch reason := strings.TrimSpace(string(body)); reason {
-		case "snapshot format downgrade", "stale or conflicting snapshot", "invalid request", "source binding mismatch":
+		reason := strings.TrimSpace(string(body))
+		if declarationError.MatchString(reason) {
+			return fmt.Errorf("%w: HTTP %d: %s", ErrNotAccepted, resp.StatusCode, reason)
+		}
+		switch reason {
+		case "incomplete snapshot", "invalid pending reference", "duplicate backend identity", "invalid Waiting array", "invalid Ready array", "invalid Backends array", "unsupported snapshot format", "invalid snapshot fields", "snapshot format downgrade", "stale or conflicting snapshot", "invalid request", "source binding mismatch":
 			return fmt.Errorf("%w: HTTP %d: %s", ErrNotAccepted, resp.StatusCode, reason)
 		}
 		return fmt.Errorf("%w: HTTP %d", ErrNotAccepted, resp.StatusCode)
@@ -123,16 +138,11 @@ func receiptError(resp *http.Response) error {
 }
 
 func (r Reporter) prepare(ctx context.Context, s p.Snapshot) (*http.Request, uint64, error) {
-	var old p.Snapshot
-	if e := r.DB.Load("snapshot", &old); e != nil {
-		return nil, 0, errors.New("cannot read persisted snapshot")
+	old, err := r.previous(s.Source)
+	if err != nil {
+		return nil, 0, err
 	}
-	if old.Source != "" && old.Source != s.Source {
-		return nil, 0, errors.New("agent database belongs to another source")
-	}
-	if s.Format == p.IndependentFormat && len(s.Backends) == 0 {
-		s.Backends = nil // The optional field is omitted in persisted JSON.
-	}
+	s.Complete()
 	s.Version = old.Version
 	if !reflect.DeepEqual(old, s) {
 		s.Version++

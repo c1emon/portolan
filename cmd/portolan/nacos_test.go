@@ -176,7 +176,7 @@ func TestNacosAgentAttemptsAndLateReceipt(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A legacy DB has a saved v7 but no confirmation.
-	if err := db.Save("snapshot", p.Snapshot{Source: a.Source, Version: 7, Synced: true}); err != nil {
+	if err := db.Save("snapshot", p.Snapshot{Format: p.IndependentFormat, Ready: []p.Declaration{}, Waiting: []p.Pending{}, Backends: []p.Backend{}, Source: a.Source, Version: 7, Synced: true}); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Close(); err != nil {
@@ -275,7 +275,7 @@ func testPendingReceipt(t *testing.T, previous uint64) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := db.Save("snapshot", p.Snapshot{Source: a.Source, Version: previous, Synced: true}); err != nil {
+		if err := db.Save("snapshot", p.Snapshot{Format: p.IndependentFormat, Ready: []p.Declaration{}, Waiting: []p.Pending{}, Backends: []p.Backend{}, Source: a.Source, Version: previous, Synced: true}); err != nil {
 			t.Fatal(err)
 		}
 		if err := db.Save("confirmedVersion", previous); err != nil {

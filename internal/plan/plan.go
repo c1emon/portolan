@@ -40,6 +40,7 @@ func (i Item) Confirmation() string {
 }
 
 type Step struct {
+	Alternative bool `json:",omitempty"`
 	Item
 	Action, Reason, MemberID string
 	Seen                     pub.View
@@ -48,7 +49,12 @@ type Step struct {
 	GroupToken               string `json:"-"`
 	PolicyDigest             string `json:",omitempty"`
 }
+type Receipt struct {
+	Step, Action string
+	Result       pub.Result
+}
 type Report struct {
+	Receipt   *Receipt        `json:",omitempty"`
 	Recovered map[string]Item `json:"-"`
 	Steps     []Step
 	Issues    []string
@@ -63,6 +69,7 @@ type Input struct {
 	Claims          []Claim
 	Inventory       map[string]Item
 	Owners          map[string]string
+	Transfers       map[string]string
 	Views           map[string]pub.View
 	Errors          map[string]string
 	Waiting         map[Association]bool
@@ -100,137 +107,13 @@ func disagreement(a, b Intent) string {
 }
 func Build(in Input) Report {
 	var report Report
+	in.Views = maps.Clone(in.Views)
 	recoverMarkers(&in, &report)
-	expected := map[string]Item{}
-	held := map[string]string{}
-	blocked := map[string]string{}
-	waitingGroups := map[string]string{}
-	groups := map[string]Intent{}
-	currentPolicies := map[Association]string{}
-	dnsAuthority := map[Association]Reference{}
-	conflict := map[string]string{}
-	claims := slices.Clone(in.Claims)
-	slices.SortFunc(claims, func(a, b Claim) int {
-		return slices.Compare([]string{a.Source, a.Object, a.Parent, a.Host}, []string{b.Source, b.Object, b.Parent, b.Host})
-	})
-	hold := func(c Claim, why string, pending bool) {
-		report.Issues = append(report.Issues, fmt.Sprintf("%s %s %s: %s", c.Source, c.Object, c.Host, why))
-		for k, i := range in.Inventory {
-			for _, r := range i.Refs {
-				// Existing databases can contain references from before the
-				// transfer and inventory updates were made atomic.
-				transferred := in.Owners[Logical(c)] == c.Source && r.Entrance(i.Host) == Logical(c) && r.Source != c.Source
-				same := r.Source == c.Source && r.Object == c.Object && r.Parent == c.Parent && i.Host == c.Host
-				if !transferred && (!same || in.Platform.Policies[r.Policy].Retired) {
-					continue
-				}
-				if pending {
-					waitingGroups[Group(i.Target, i.Host)] = why
-				} else {
-					held[k] = why
-				}
-			}
-		}
-	}
-	type resolvedClaim struct {
-		entry   string
-		intents []Intent
-	}
-	var resolved []resolvedClaim
-	sources := map[string]string{}
-	competing := map[string]bool{}
-	ownerRefs := map[string][]Reference{}
-	for _, c := range claims {
-		entry := Logical(c)
-		owner := in.Owners[entry]
-		if owner != "" && owner != c.Source {
-			report.Issues = append(report.Issues, fmt.Sprintf("%s %s ignored after transfer to %s", c.Source, Logical(c), owner))
-			continue
-		}
-		name, e := in.Platform.Select(c)
-		if e != nil {
-			hold(c, e.Error(), false)
-			continue
-		}
-		association := Association{c.Source, c.Ref}
-		currentPolicies[association] = name
-		pending := in.PendingBackends[association]
-		var intents []Intent
-		if pending == "" {
-			intents, e = in.Platform.resolve(c, name, func(target string, err error) {
-				// Missing intents for an invalid DNS owner are not withdrawals.
-				// Hold all records for that owner, including other references.
-				blocked[Group(target, c.Host)] = err.Error()
-				report.Issues = append(report.Issues, fmt.Sprintf("%s %s %s target %s: %v", c.Source, c.Object, c.Host, target, err))
-			})
-			if e != nil {
-				hold(c, e.Error(), false)
-				continue
-			}
-			if !in.Waiting[association] {
-				dnsAuthority[association] = in.Platform.dnsReference(c, name)
-			}
-		}
-		if owner == c.Source {
-			ownerRefs[entry] = append(ownerRefs[entry], c.Reference(name))
-		}
-		if in.Platform.Policies[name].Retired || len(in.Platform.Policies[name].Targets) == 0 {
-			continue
-		}
-		if previous, ok := sources[entry]; ok && previous != c.Source {
-			competing[entry] = true
-		}
-		sources[entry] = c.Source
-		if in.Waiting[association] {
-			hold(c, "source association awaiting confirmation", false)
-			continue
-		}
-		if pending != "" {
-			hold(c, pending, true)
-			continue
-		}
-		resolved = append(resolved, resolvedClaim{entry: entry, intents: intents})
-	}
-	for _, c := range resolved {
-		for _, v := range c.intents {
-			k := Group(v.Target, v.Host) + "/" + v.Type
-			if competing[c.entry] {
-				conflict[k] = "competing sources for logical entrance"
-			}
-			if old, ok := groups[k]; ok {
-				if why := disagreement(old, v); why != "" {
-					conflict[k] = why
-				}
-				old.Refs = append(old.Refs, v.Refs...)
-				groups[k] = old
-			} else {
-				groups[k] = v
-			}
-		}
-	}
-	for k, v := range groups {
-		slices.SortFunc(v.Refs, func(a, b Reference) int { return strings.Compare(fmt.Sprint(a), fmt.Sprint(b)) })
-		var slots []int
-		if in.Platform.Targets[v.Target].Type == "rfc2136" {
-			slots = markerSlots(in, v)
-		}
-		for pos := range v.Values {
-			i := Item{Intent: v, Slot: pos, Want: &v.Values[pos]}
-			if slots != nil {
-				i.Slot = slots[pos]
-			}
-			old := in.Inventory[i.Key()]
-			i.Confirmed, i.PendingWrite, i.Absent = old.Confirmed, old.PendingWrite, old.Absent
-			i.Attempt = old.Attempt
-			i.RemoteID, i.Proof = old.RemoteID, old.Proof
-			i.Last = old.Last
-			i.Observed, i.ObservedAt = old.Observed, old.ObservedAt
-			expected[i.Key()] = i
-			if conflict[k] != "" {
-				held[i.Key()] = conflict[k]
-			}
-		}
-	}
+	auth := authorize(in, &report)
+	held, blocked, waitingGroups := auth.held, auth.blocked, auth.waiting
+	resolved, competing, ownerRefs := auth.resolved, auth.competing, auth.ownerRefs
+	groups, conflict := mergeIntents(resolved, competing)
+	expected := matchMembers(in, groups, conflict, held)
 	for k, old := range in.Inventory {
 		for _, r := range old.Refs {
 			if competing[r.Entrance(old.Host)] {
@@ -263,9 +146,6 @@ func Build(in Input) Report {
 			mode := ""
 			for _, r := range old.Refs {
 				policy := r.Policy
-				if current, ok := currentPolicies[Association{r.Source, p.Ref{Object: r.Object, Parent: r.Parent, Host: old.Host}}]; ok {
-					policy = current
-				}
 				if pol, ok := in.Platform.Policies[policy]; ok {
 					if mode != "" && mode != pol.Mode {
 						held[k] = "conflicting cleanup modes"
@@ -306,7 +186,8 @@ func Build(in Input) Report {
 		}
 		desiredKinds[name] = k
 	}
-	for k, i := range expected {
+	for _, k := range slices.Sorted(maps.Keys(expected)) {
+		i := expected[k]
 		g := Group(i.Target, i.Host)
 		if why := held[k]; why != "" {
 			blocked[g] = why
@@ -328,30 +209,7 @@ func Build(in Input) Report {
 		g := Group(i.Target, i.Host)
 		view, ok := in.Views[g]
 		markers := in.Platform.Targets[i.Target].Type == "rfc2136"
-		// An authorized policy switch can leave a manual update or withdrawal
-		// queued. Preserve its cleanup authority even if no write takes place.
-		// Refresh only existing associations, leaving the confirmed data and
-		// pending operation (including its original authorization) untouched.
-		if previous, tracked := in.Inventory[k]; markers && tracked && blocked[g] == "" && waitingGroups[g] == "" {
-			refs := slices.Clone(previous.Refs)
-			for n, ref := range refs {
-				a := Association{ref.Source, p.Ref{Object: ref.Object, Parent: ref.Parent, Host: i.Host}}
-				if current, valid := dnsAuthority[a]; valid && current.Entrance(i.Host) == ref.Entrance(i.Host) {
-					refs[n] = current
-				}
-			}
-			if !slices.Equal(previous.Refs, refs) {
-				if i.Want == nil && slices.Equal(i.Refs, previous.Refs) {
-					i.Refs = refs
-				}
-				previous.Refs = refs
-				if report.Recovered == nil {
-					report.Recovered = map[string]Item{}
-				}
-				report.Recovered[k] = previous
-			}
-		}
-		s := Step{Item: i, Seen: view}
+		s := Step{Item: i, Seen: view, PolicyDigest: in.Scopes[i.Target]}
 		if markers {
 			s.Scope = in.Scopes[i.Target]
 			options := map[string]Options{}
@@ -380,7 +238,32 @@ func Build(in Input) Report {
 		default:
 			classify(&s, known, g)
 		}
-		if s.Action == "adopt" && s.MemberID == "" && s.Want != nil {
+		if previous := in.Inventory[k]; previous.pendingCreate() && previous.Last.Status == pub.Written && (s.Action == "create" || s.Action == "adopt" || s.Action == "forget") {
+			s.Action = "wait"
+			s.Reason = "accepted create awaiting readback"
+		}
+		if previous := in.Inventory[k]; previous.UnprovenCreate() && (s.Action == "adopt" || s.Action != "conflict" && s.Action != "wait" && s.MemberID == "") {
+			s.Action = "wait"
+			s.Reason = "create unverified; ownership proof required"
+			if previous.Confirmed == nil && i.Want == nil && !view.Pending && len(view.Members) <= 1 && (len(view.Members) == 0 || view.Members[0].Proof == "" && view.Members[0].ID != "" && view.Members[0].Type == i.Type) && withdrawn(in, previous) {
+				s.Action = "resolve-unowned"
+				s.Reason = "verify remote request has terminated before releasing local reservation"
+				s.Scope = in.Scopes[i.Target]
+			}
+		}
+		if !markers && s.Action == "create" && (s.Type == "A" || s.Type == "AAAA") {
+			report.Steps = append(report.Steps, s)
+			for _, m := range view.Members {
+				if m.Type == s.Type && !known[g+"/"+m.ID] && !slices.ContainsFunc(i.Values, func(v pub.Value) bool { return sameData(v, m.Value) }) {
+					choice := s
+					choice.Action = "adopt"
+					choice.Reason = "optional adoption of a different address"
+					choice.MemberID = m.ID
+					choice.Alternative = true
+					report.Steps = append(report.Steps, choice)
+				}
+			}
+		} else if s.Action == "adopt" && s.MemberID == "" && s.Want != nil {
 			for _, m := range view.Members {
 				if m.Type == s.Type && !known[g+"/"+m.ID] {
 					candidate := s
@@ -425,6 +308,11 @@ func classify(s *Step, known map[string]bool, g string) {
 			return
 		}
 		if s.Want == nil {
+			if s.Seen.Pending && s.UnprovenCreate() {
+				s.Action = "verify"
+				s.Reason = "awaiting stable observation"
+				return
+			}
 			s.Action = "delete"
 			return
 		}
@@ -437,6 +325,18 @@ func classify(s *Step, known map[string]bool, g string) {
 			return
 		}
 		s.Action = "none"
+		return
+	}
+	if (s.Type == "A" || s.Type == "AAAA") && s.Want != nil && !otherType {
+		for _, m := range manual {
+			if sameData(m.Value, *s.Want) {
+				s.Action = "adopt"
+				s.MemberID = m.ID
+				s.Reason = "matching address requires adoption"
+				return
+			}
+		}
+		s.Action = "create"
 		return
 	}
 	if len(manual) > 0 {
@@ -463,4 +363,208 @@ func classify(s *Step, known map[string]bool, g string) {
 		return
 	}
 	s.Action = "create"
+}
+
+func (i Item) pendingCreate() bool {
+	return i.Action == "create" && i.Attempt != "" && (i.Last.Status == pub.Unknown || i.Last.Status == pub.Written)
+}
+func (i Item) UnprovenCreate() bool {
+	// Confirmed can describe a previous incarnation lost to drift.
+	return i.Action == "create" && i.Attempt != "" && i.RemoteID == "" && i.Proof != "" && i.Last.Status == pub.Unknown
+}
+func withdrawn(in Input, item Item) bool {
+	if len(item.Refs) == 0 {
+		return false
+	}
+	for _, r := range item.Refs {
+		for _, c := range in.Claims {
+			if c.Source == r.Source && c.Object == r.Object && c.Parent == r.Parent && c.Host == item.Host {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+type resolvedClaim struct {
+	entry   string
+	intents []Intent
+}
+
+type authorization struct {
+	resolved               []resolvedClaim
+	held, blocked, waiting map[string]string
+	competing              map[string]bool
+	ownerRefs              map[string][]Reference
+}
+
+func authorize(in Input, report *Report) authorization {
+
+	held := map[string]string{}
+	blocked := map[string]string{}
+	waitingGroups := map[string]string{}
+
+	claims := slices.Clone(in.Claims)
+	slices.SortFunc(claims, func(a, b Claim) int {
+		return slices.Compare([]string{a.Source, a.Object, a.Parent, a.Host}, []string{b.Source, b.Object, b.Parent, b.Host})
+	})
+	hold := func(c Claim, why string, pending bool) {
+		report.Issues = append(report.Issues, fmt.Sprintf("%s %s %s: %s", c.Source, c.Object, c.Host, why))
+		for k, i := range in.Inventory {
+			for _, r := range i.Refs {
+				// Existing databases can contain references from before the
+				// transfer and inventory updates were made atomic.
+				transferred := in.Owners[Logical(c)] == c.Source && r.Entrance(i.Host) == Logical(c) && r.Source != c.Source
+				same := r.Source == c.Source && r.Object == c.Object && r.Parent == c.Parent && i.Host == c.Host
+				if !transferred && (!same || in.Platform.Policies[r.Policy].Retired) {
+					continue
+				}
+				if pending {
+					waitingGroups[Group(i.Target, i.Host)] = why
+				} else {
+					held[k] = why
+				}
+			}
+		}
+	}
+
+	var resolved []resolvedClaim
+	sources := map[string]string{}
+	competing := map[string]bool{}
+	ownerRefs := map[string][]Reference{}
+	for _, c := range claims {
+		entry := Logical(c)
+		owner := in.Owners[entry]
+		if owner != "" && owner != c.Source && in.Transfers[entry] != "" {
+			report.Issues = append(report.Issues, fmt.Sprintf("%s %s ignored after transfer to %s", c.Source, Logical(c), owner))
+			continue
+		}
+		name, e := in.Platform.Select(c)
+		if e != nil {
+			hold(c, e.Error(), false)
+			continue
+		}
+		association := Association{c.Source, c.Ref}
+
+		pending := in.PendingBackends[association]
+		var intents []Intent
+		if pending == "" {
+			intents, e = in.Platform.ResolveTargets(c, name, func(target string, err error) {
+				// Missing intents for an invalid DNS owner are not withdrawals.
+				// Hold all records for that owner, including other references.
+				blocked[Group(target, c.Host)] = err.Error()
+				report.Issues = append(report.Issues, fmt.Sprintf("%s %s %s target %s: %v", c.Source, c.Object, c.Host, target, err))
+			})
+			if e != nil {
+				hold(c, e.Error(), false)
+				continue
+			}
+
+		}
+		if owner == c.Source {
+			ownerRefs[entry] = append(ownerRefs[entry], in.Platform.Reference(c, name))
+		}
+		if in.Platform.Policies[name].Retired || len(in.Platform.Policies[name].Targets) == 0 {
+			continue
+		}
+		if previous, ok := sources[entry]; (ok && previous != c.Source) || (owner != "" && owner != c.Source) {
+			report.Issues = append(report.Issues, fmt.Sprintf("%s competing sources %s %s %s", entry, owner, previous, c.Source))
+			competing[entry] = true
+		}
+		sources[entry] = c.Source
+		if in.Waiting[association] {
+			hold(c, "source association awaiting confirmation", false)
+			continue
+		}
+		if pending != "" {
+			hold(c, pending, true)
+			continue
+		}
+		resolved = append(resolved, resolvedClaim{entry: entry, intents: intents})
+	}
+
+	return authorization{resolved: resolved, held: held, blocked: blocked, waiting: waitingGroups, competing: competing, ownerRefs: ownerRefs}
+}
+
+// CurrentReferences uses the same authorization and conflict rules as Build.
+// A verified shared member can gain or lose references even if no reconciliation
+// runs between two snapshots. Never reassign an unresolved operation.
+func CurrentReferences(in Input) map[string][]Reference {
+	auth := authorize(in, &Report{})
+	groups, conflicts := mergeIntents(auth.resolved, auth.competing)
+	out := map[string][]Reference{}
+	for key, item := range in.Inventory {
+		if item.Confirmed == nil || item.PendingWrite != nil || item.pendingCreate() {
+			continue
+		}
+		group := Group(item.Target, item.Host)
+		kind := group + "/" + item.Type
+		if auth.held[key] != "" || auth.blocked[group] != "" || auth.waiting[group] != "" || conflicts[kind] != "" {
+			continue
+		}
+		if slices.ContainsFunc(item.Refs, func(r Reference) bool { return auth.competing[r.Entrance(item.Host)] }) {
+			continue
+		}
+		intent, ok := groups[kind]
+		// An unexecuted change of value carries the current cleanup authority.
+		// Confirmed, ID and proof remain the old member's evidence.
+		if !ok {
+			continue
+		}
+		out[key] = intent.Refs
+	}
+	return out
+}
+
+func mergeIntents(resolved []resolvedClaim, competing map[string]bool) (map[string]Intent, map[string]string) {
+	groups := map[string]Intent{}
+	conflict := map[string]string{}
+	for _, c := range resolved {
+		for _, v := range c.intents {
+			k := Group(v.Target, v.Host) + "/" + v.Type
+			if competing[c.entry] {
+				conflict[k] = "competing sources for logical entrance"
+			}
+			if old, ok := groups[k]; ok {
+				if why := disagreement(old, v); why != "" {
+					conflict[k] = why
+				}
+				old.Refs = append(old.Refs, v.Refs...)
+				groups[k] = old
+			} else {
+				groups[k] = v
+			}
+		}
+	}
+
+	return groups, conflict
+}
+func matchMembers(in Input, groups map[string]Intent, conflict, held map[string]string) map[string]Item {
+	expected := map[string]Item{}
+	for k, v := range groups {
+		slices.SortFunc(v.Refs, func(a, b Reference) int { return strings.Compare(fmt.Sprint(a), fmt.Sprint(b)) })
+		var slots []int
+		if in.Platform.Targets[v.Target].Type == "rfc2136" || v.Type == "A" || v.Type == "AAAA" {
+			slots = memberSlots(in, v)
+		}
+		for pos := range v.Values {
+			i := Item{Intent: v, Slot: pos, Want: &v.Values[pos]}
+			if slots != nil {
+				i.Slot = slots[pos]
+			}
+			old := in.Inventory[i.Key()]
+			i.Confirmed, i.PendingWrite, i.Absent = old.Confirmed, old.PendingWrite, old.Absent
+			i.Attempt = old.Attempt
+			i.Action = old.Action
+			i.RemoteID, i.Proof = old.RemoteID, old.Proof
+			i.Last = old.Last
+			i.Observed, i.ObservedAt = old.Observed, old.ObservedAt
+			expected[i.Key()] = i
+			if conflict[k] != "" {
+				held[i.Key()] = conflict[k]
+			}
+		}
+	}
+
+	return expected
 }

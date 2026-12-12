@@ -72,12 +72,12 @@ func TestMarkerInvalidDestinationBlocksTransfer(t *testing.T) {
 	other := snap(1, d)
 	other.Source = "other"
 	l.accept(other)
-	entry := plan.Logical(plan.Claim{Source: "sea", Declaration: d})
+	entry := "edge/" + d.Host
 	err := l.engine.Transfer(l.ctx, entry, "sea", "other")
 	if err == nil || !strings.Contains(err.Error(), "zone apex") {
 		t.Fatal("transfer accepted a partially valid destination", err)
 	}
-	if stateOf(t, l).Owners[entry] != "" || a.writes != 2 {
+	if stateOf(t, l).Owners[entry] != "sea" || a.writes != 2 {
 		t.Fatal("failed transfer changed ownership")
 	}
 }

@@ -16,7 +16,7 @@ import (
 
 func TestGatewayBackendMapping(t *testing.T) {
 	for _, mapping := range []map[string]string{
-		{"bad/id": "gw/public"}, {"edge": "public"}, {"edge": "gw/extra/public"}, {"edge": "gw/public", "other": "gw/public"},
+		nil, {}, {"bad/id": "gw/public"}, {"edge": "public"}, {"edge": "gw/extra/public"}, {"edge": "gw/public", "other": "gw/public"},
 	} {
 		if (Reader{GatewayBackends: mapping}).Validate() == nil {
 			t.Fatalf("accepted invalid mapping %v", mapping)

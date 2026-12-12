@@ -81,9 +81,16 @@ func (a *Adapter) Read(ctx context.Context, host string) (p.View, error) {
 	return v, nil
 }
 func (a *Adapter) Write(ctx context.Context, c p.Change) p.Result {
+	send, result := a.Prepare(ctx, c, false)
+	if send == nil {
+		return result
+	}
+	return send()
+}
+func (a *Adapter) Prepare(ctx context.Context, c p.Change, adopt bool) (func() p.Result, p.Result) {
 	v, e := a.Read(ctx, c.Host)
 	if e != nil || !reflect.DeepEqual(v, c.Before) {
-		return p.Result{Status: p.Rejected, Reason: "observation changed"}
+		return nil, p.Result{Status: p.Rejected, Reason: "observation changed"}
 	}
 	path := a.path()
 	method := http.MethodPost
@@ -94,7 +101,7 @@ func (a *Adapter) Write(ctx context.Context, c p.Change) p.Result {
 	var body any
 	if c.Want == nil {
 		if c.ID == "" {
-			return p.Result{Status: p.Rejected, Reason: "missing record ID"}
+			return nil, p.Result{Status: p.Rejected, Reason: "missing record ID"}
 		}
 		method = http.MethodDelete
 	} else {
@@ -109,16 +116,21 @@ func (a *Adapter) Write(ctx context.Context, c p.Change) p.Result {
 		Success bool
 		Result  struct{ ID string }
 	}
-	e = a.Client.Execute(ctx, method, path, body, &res)
-	if e != nil {
-		var api *cf.Error
-		if errors.As(e, &api) && api.StatusCode >= 400 && api.StatusCode < 500 {
-			return p.Result{Status: p.Rejected, Reason: fmt.Sprintf("Cloudflare HTTP %d", api.StatusCode)}
+	return func() p.Result {
+		e = a.Client.Execute(ctx, method, path, body, &res)
+		if e != nil {
+			var api *cf.Error
+			if errors.As(e, &api) && api.StatusCode >= 400 && api.StatusCode < 500 {
+				return p.Result{Status: p.Rejected, Reason: fmt.Sprintf("Cloudflare HTTP %d", api.StatusCode)}
+			}
+			return p.Result{Status: p.Unknown, Reason: "Cloudflare response unavailable"}
 		}
-		return p.Result{Status: p.Unknown, Reason: "Cloudflare response unavailable"}
-	}
-	if !res.Success || res.Result.ID == "" {
-		return p.Result{Status: p.Unknown, Reason: "record receipt unavailable"}
-	}
-	return p.Result{Status: p.Written, ID: res.Result.ID}
+		if !res.Success || res.Result.ID == "" {
+			return p.Result{Status: p.Unknown, Reason: "record receipt unavailable"}
+		}
+		if c.ID != "" && res.Result.ID != c.ID {
+			return p.Result{Status: p.Conflict, Reason: "Cloudflare receipt ID changed"}
+		}
+		return p.Result{Status: p.Written, ID: res.Result.ID}
+	}, p.Result{}
 }

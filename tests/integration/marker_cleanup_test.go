@@ -33,8 +33,8 @@ func TestMarkerRetainsLatestCleanupAuthority(t *testing.T) {
 			l.accept(files)
 			_ = l.engine.Plan(l.ctx)
 			key := plan.Group("internal", host) + "/A/0"
-			if stateOf(t, l).Inventory[key].Refs[0].Policy != "sea-edge" {
-				t.Fatal("read-only plan persisted a change of authority")
+			if stateOf(t, l).Inventory[key].Refs[0].Policy != "review" {
+				t.Fatal("snapshot did not persist cleanup authority")
 			}
 			l.run()
 			step := l.step("internal", "A")

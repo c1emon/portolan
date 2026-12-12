@@ -116,6 +116,7 @@ func TestRFC2136ControllerExampleAndReload(t *testing.T) {
 		t.Fatal(err)
 	}
 	snapshot.Version = 1
+	snapshot.Complete()
 	if err := engine.Accept(agent.Source, snapshot); err != nil {
 		t.Fatal(err)
 	}

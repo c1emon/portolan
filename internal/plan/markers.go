@@ -141,6 +141,10 @@ func checkMarkers(v pub.View, keys []string, inventory map[string]Item) (map[str
 				before = before && current.TTL != q.After.TTL
 			}
 		}
+		if i.pendingCreate() && !exists && !after {
+			// A preimage is not a terminal receipt. Keep the original request.
+			continue
+		}
 		if !before && !after {
 			return nil, "DNS observation matches neither pending image"
 		}
@@ -170,7 +174,7 @@ func checkMarkers(v pub.View, keys []string, inventory map[string]Item) (map[str
 
 // Match unchanged values before assigning vacated slots. A manual collision
 // needs a separate slot so adoption cannot overwrite the prior owner's proof.
-func markerSlots(in Input, v Intent) []int {
+func memberSlots(in Input, v Intent) []int {
 	slots := make([]int, len(v.Values))
 	used := map[int]bool{}
 	old := map[int]Item{}
@@ -179,22 +183,58 @@ func markerSlots(in Input, v Intent) []int {
 			old[i.Slot] = i
 		}
 	}
-	for n, val := range v.Values {
+	for n := range slots {
 		slots[n] = -1
-		for slot, i := range old {
-			if i.Confirmed != nil && sameData(*i.Confirmed, val) {
-				slots[n] = slot
-				used[slot] = true
-				break
+	}
+	ordered := slices.Sorted(maps.Keys(old))
+	// Reserve confirmed addresses across the whole set before assigning an
+	// adopted member to a different requested address.
+	match := func(value func(Item) *pub.Value) {
+		for n, val := range v.Values {
+			if slots[n] >= 0 {
+				continue
+			}
+			for _, slot := range ordered {
+				if used[slot] {
+					continue
+				}
+				if want := value(old[slot]); want != nil && sameData(*want, val) {
+					slots[n] = slot
+					used[slot] = true
+					break
+				}
 			}
 		}
 	}
+	// Reserve an unresolved create's requested address, even when the
+	// previous incarnation had a different confirmed address.
+	match(func(i Item) *pub.Value {
+		if i.pendingCreate() {
+			return i.Want
+		}
+		return nil
+	})
+	match(func(i Item) *pub.Value {
+		if i.pendingCreate() {
+			return nil
+		}
+		return i.Confirmed
+	})
+	match(func(i Item) *pub.Value {
+		if i.Action == "adopt" {
+			return i.Want
+		}
+		return nil
+	})
 	for n, val := range v.Values {
 		if slots[n] >= 0 {
 			continue
 		}
 		manual := slices.ContainsFunc(in.Views[Group(v.Target, v.Host)].Members, func(m pub.Member) bool { return m.Proof == "" && sameData(val, m.Value) })
-		for _, slot := range slices.Sorted(maps.Keys(old)) {
+		for _, slot := range ordered {
+			if old[slot].pendingCreate() || in.Platform.Targets[v.Target].Type == "cloudflare" && old[slot].Confirmed != nil {
+				continue
+			}
 			if !used[slot] && old[slot].PendingWrite == nil && (!manual || old[slot].Confirmed == nil) {
 				slots[n] = slot
 				break
