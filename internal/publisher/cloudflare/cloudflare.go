@@ -19,12 +19,13 @@ import (
 )
 
 type Adapter struct {
+	connection   [32]byte
 	Client       *cf.Client
 	ZoneID, Zone string
 }
 
 func New(token, id, zone string) *Adapter {
-	return &Adapter{cf.NewClient(option.WithAPIToken(token), option.WithMaxRetries(0), option.WithRequestTimeout(15*time.Second)), id, zone}
+	return &Adapter{p.Connection(id, zone, token), cf.NewClient(option.WithAPIToken(token), option.WithMaxRetries(0), option.WithRequestTimeout(15*time.Second)), id, zone}
 }
 func (a *Adapter) Types() []string { return []string{"A", "AAAA", "CNAME"} }
 func (a *Adapter) Scope(ctx context.Context) (string, error) {
@@ -89,7 +90,10 @@ func (a *Adapter) Write(ctx context.Context, c p.Change) p.Result {
 }
 func (a *Adapter) Prepare(ctx context.Context, c p.Change, adopt bool) (func() p.Result, p.Result) {
 	v, e := a.Read(ctx, c.Host)
-	if e != nil || !reflect.DeepEqual(v, c.Before) {
+	if e != nil {
+		return nil, p.Result{Status: p.Rejected, Recovery: p.Retry, Reason: "preflight unavailable"}
+	}
+	if !reflect.DeepEqual(v, c.Before) {
 		return nil, p.Result{Status: p.Rejected, Reason: "observation changed"}
 	}
 	path := a.path()
@@ -121,7 +125,7 @@ func (a *Adapter) Prepare(ctx context.Context, c p.Change, adopt bool) (func() p
 		if e != nil {
 			var api *cf.Error
 			if errors.As(e, &api) && api.StatusCode >= 400 && api.StatusCode < 500 {
-				return p.Result{Status: p.Rejected, Reason: fmt.Sprintf("Cloudflare HTTP %d", api.StatusCode)}
+				return p.Result{Status: p.Rejected, Recovery: p.HTTPRecovery(api.StatusCode), Reason: fmt.Sprintf("Cloudflare HTTP %d", api.StatusCode)}
 			}
 			return p.Result{Status: p.Unknown, Reason: "Cloudflare response unavailable"}
 		}
@@ -134,3 +138,5 @@ func (a *Adapter) Prepare(ctx context.Context, c p.Change, adopt bool) (func() p
 		return p.Result{Status: p.Written, ID: res.Result.ID}
 	}, p.Result{}
 }
+
+func (a *Adapter) Connection() [32]byte { return a.connection }

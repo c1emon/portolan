@@ -26,7 +26,7 @@ func (a *Adapter) apply(ctx context.Context, c p.Change, adopt bool) p.Result {
 func (a *Adapter) Prepare(ctx context.Context, c p.Change, adopt bool) (func() p.Result, p.Result) {
 	current, err := a.Read(ctx, c.Host)
 	if err != nil {
-		return nil, p.Result{Status: p.Rejected, Reason: err.Error()}
+		return nil, p.Result{Status: p.Rejected, Recovery: p.Retry, Reason: err.Error()}
 	}
 	if current.Conflict != "" {
 		return nil, p.Result{Status: p.Conflict, Reason: current.Conflict}
@@ -53,7 +53,9 @@ func (a *Adapter) Prepare(ctx context.Context, c p.Change, adopt bool) (func() p
 		case dns.RcodeSuccess:
 		case dns.RcodeNameError, dns.RcodeNXRrset, dns.RcodeYXDomain, dns.RcodeYXRrset:
 			return p.Result{Status: p.Conflict, Reason: reason}
-		case dns.RcodeRefused, dns.RcodeNotAuth, dns.RcodeNotZone, dns.RcodeFormatError, dns.RcodeNotImplemented:
+		case dns.RcodeRefused, dns.RcodeNotAuth:
+			return p.Result{Status: p.Rejected, Recovery: p.Permission, Reason: reason}
+		case dns.RcodeNotZone, dns.RcodeFormatError, dns.RcodeNotImplemented:
 			return p.Result{Status: p.Rejected, Reason: reason}
 		default:
 			return p.Result{Status: p.Unknown, Reason: reason}
