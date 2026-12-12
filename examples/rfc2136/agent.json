@@ -1,0 +1,8 @@
+{
+  "source": "apps",
+  "provider": "file",
+  "path": "examples/rfc2136/services.yaml",
+  "controller": "http://127.0.0.1:9080",
+  "credentialRef": "PORTOLAN_APPS_TOKEN",
+  "database": "rfc2136-agent.db"
+}

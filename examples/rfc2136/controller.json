@@ -1,0 +1,29 @@
+{
+  "listen": "127.0.0.1:9080",
+  "database": "rfc2136-controller.db",
+  "adminCredential": "PORTOLAN_ADMIN_TOKEN",
+  "sourceCredentials": {"apps": "PORTOLAN_APPS_TOKEN"},
+  "platform": {
+    "targets": {
+      "internal": {
+        "type": "rfc2136", "zone": "apps.example.com", "view": "internal",
+        "defaults": {"record": {"mode": "address", "source": "backend"}, "ttl": 60}
+      }
+    },
+    "policies": {
+      "direct": {"mode": "manual", "targets": {"internal": {}}},
+      "alias": {"mode": "manual", "targets": {"internal": {"record": {"mode": "cname", "target": "wiki.apps.example.com"}}}}
+    },
+    "backendSources": {"gateway": {"source": "apps"}},
+    "bindings": [
+      {"source": "apps", "entrance": "internal", "defaultBackend": "gateway", "allowedBackends": ["gateway"],
+       "defaultPolicy": "direct", "allowedPolicies": ["direct", "alias"]}
+    ]
+  },
+  "connections": {
+    "internal": {
+      "server": "192.0.2.53:53", "keyName": "publisher.example.com.",
+      "credentialRef": "PORTOLAN_DNS_TSIG", "identity": "apps-internal-01"
+    }
+  }
+}

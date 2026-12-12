@@ -60,6 +60,10 @@ func TestRFC2136MergedPolicy(t *testing.T) {
 	if err := f.Validate(caps); err == nil {
 		t.Fatal("explicit proxied=false accepted")
 	}
+	f.Policies["publish"].Targets["dns"] = Options{TTL: &ttl, Record: &Record{Mode: "address", Source: "platform", Addresses: []string{"::ffff:192.0.2.22"}}}
+	if err := f.Validate(caps); err == nil {
+		t.Fatal("unsupported IPv4-mapped AAAA accepted")
+	}
 	f.Policies["publish"].Targets["dns"] = Options{TTL: &ttl}
 	var claim Claim
 	claim.Host = "example.net"

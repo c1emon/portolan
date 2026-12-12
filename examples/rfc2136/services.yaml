@@ -1,0 +1,7 @@
+backends:
+  - name: gateway
+    addresses: [192.0.2.25, "2001:db8::25"]
+publications:
+  - hostname: wiki.apps.example.com
+  - hostname: docs.apps.example.com
+    policy: alias

@@ -172,7 +172,7 @@ func values(t Target, o Options, backends []string) ([]pub.Value, error) {
 	var out []pub.Value
 	for _, v := range ips {
 		ip, e := netip.ParseAddr(v)
-		if e != nil || ip.Zone() != "" {
+		if e != nil || ip.Zone() != "" || t.Type == "rfc2136" && ip.Is4In6() {
 			return nil, fmt.Errorf("invalid address")
 		}
 		typ := "AAAA"
