@@ -24,4 +24,4 @@
 
 ## 4. 集成检查
 
-- [ ] 4.1 运行 `go test ./... -count=1`、`go test -race ./internal/controller ./internal/plan ./tests/integration`、`go vet ./...`、`go build -o /dev/null ./cmd/portolan` 和 `openspec validate improve-controller-reconciliation --strict`，确认无竞态且既有保护行为通过。
+- [x] 4.1 运行 `go test ./... -count=1`、`go test -race ./internal/controller ./internal/plan ./tests/integration`、`go vet ./...`、`go build -o /dev/null ./cmd/portolan` 和 `openspec validate improve-controller-reconciliation --strict`，确认无竞态且既有保护行为通过。
