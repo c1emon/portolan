@@ -2,11 +2,12 @@ package rfc2136
 
 import (
 	"context"
-	"github.com/miekg/dns"
 	"net"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/miekg/dns"
 )
 
 const zone = "example.org."

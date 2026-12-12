@@ -249,3 +249,47 @@ func TestReceipts(t *testing.T) {
 		})
 	}
 }
+
+func TestChangedExistingRRSetsRejectEntireWithdrawal(t *testing.T) {
+	for _, race := range []dns.RR{
+		businessRR(host, p.Value{Type: "A", Data: "192.0.2.3", TTL: 60}),
+		markerRR(mark, p.Member{Proof: "unexpected", Value: second.Value}),
+	} {
+		z := &zoneState{records: []dns.RR{businessRR(host, first.Value), businessRR(host, second.Value), markerRR(mark, first)}, race: race}
+		a := z.serve(t)
+		c := p.Change{Host: host, ID: first.ID, Proof: first.Proof, Before: readView(t, a)}
+		if got := a.Write(t.Context(), c); got.Status != p.Conflict {
+			t.Fatal(got)
+		}
+		z.Lock()
+		intact := z.updates == 1 && len(z.records) == 4
+		z.Unlock()
+		if !intact {
+			t.Fatal("withdrawal was not conditionally rejected")
+		}
+	}
+}
+
+func TestAliasRequiresVacantName(t *testing.T) {
+	want := p.Value{Type: "CNAME", Data: "other.example.org", TTL: 60}
+	c := p.Change{Host: host, Proof: "alias", Want: &want}
+	z := &zoneState{records: []dns.RR{parseRR(t, host+" 60 IN TXT \"hidden\"")}}
+	if got := z.serve(t).Write(t.Context(), c); got.Status != p.Conflict {
+		t.Fatal(got)
+	}
+	a := new(zoneState).serve(t)
+	if got := a.Write(t.Context(), c); got.Status != p.Verified {
+		t.Fatal(got)
+	}
+	c.ID = c.Proof
+	c.Before = readView(t, a)
+	want.Data = "changed.example.org"
+	if got := a.Write(t.Context(), c); got.Status != p.Verified {
+		t.Fatal(got)
+	}
+	c.Before = readView(t, a)
+	c.Want = nil
+	if got := a.Write(t.Context(), c); got.Status != p.Verified {
+		t.Fatal(got)
+	}
+}
