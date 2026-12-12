@@ -103,3 +103,34 @@ func TestAmbiguousOrBrokenObservations(t *testing.T) {
 		})
 	}
 }
+
+func TestPositiveAuthority(t *testing.T) {
+	const foreign = "other.test. 60 IN SOA ns.other.test. host.other.test. 1 2 3 4 5"
+	for _, test := range []struct {
+		name              string
+		query             uint16
+		answer, authority string
+		code              int
+		valid             bool
+	}{
+		{"direct CNAME NXDOMAIN", dns.TypeCNAME, "CNAME elsewhere.other.test.", "example.org. 60 IN SOA ns.example.org. host.example.org. 1 2 3 4 5", dns.RcodeNameError, false},
+		{"direct CNAME foreign SOA", dns.TypeCNAME, "CNAME elsewhere.other.test.", foreign, dns.RcodeSuccess, false},
+		{"address referral", dns.TypeA, "A 192.0.2.1", "eu.example.org. 60 IN NS ns.example.org.", dns.RcodeSuccess, false},
+		{"address foreign SOA", dns.TypeA, "A 192.0.2.1", foreign, dns.RcodeSuccess, false},
+		{"address apex NS", dns.TypeA, "A 192.0.2.1", "example.org. 60 IN NS ns.example.org.", dns.RcodeSuccess, true},
+		{"followed negative", dns.TypeA, "CNAME elsewhere.other.test.", foreign, dns.RcodeNameError, true},
+		{"followed referral", dns.TypeAAAA, "CNAME elsewhere.other.test.", "other.test. 60 IN NS ns.other.test.", dns.RcodeSuccess, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			a := testServer(t, func(q, r *dns.Msg) {
+				r.Answer = []dns.RR{parseRR(t, host+" 60 IN "+test.answer)}
+				r.Ns = []dns.RR{parseRR(t, test.authority)}
+				r.Rcode = test.code
+			})
+			rr, _, err := a.query(t.Context(), host, test.query)
+			if (err == nil) != test.valid || test.valid && len(rr) != 1 {
+				t.Fatalf("got %v, error %v", rr, err)
+			}
+		})
+	}
+}

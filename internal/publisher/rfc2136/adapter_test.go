@@ -104,7 +104,7 @@ func authority(t *testing.T, q, r *dns.Msg, records []dns.RR) {
 }
 
 func TestIdentityAndTransport(t *testing.T) {
-	for _, mode := range []string{"valid", "unsigned", "wrong MAC", "opcode", "question", "timeout", "recursive", "identity", "missing SOA", "referral", "wrong zone", "rcode"} {
+	for _, mode := range []string{"valid", "unsigned", "wrong MAC", "wrong class", "wrong TTL", "opcode", "question", "timeout", "recursive", "identity", "wildcard identity", "missing SOA", "referral", "wrong zone", "rcode"} {
 		t.Run(mode, func(t *testing.T) {
 			a := testServer(t, func(q, r *dns.Msg) {
 				authority(t, q, r, nil)
@@ -113,6 +113,12 @@ func TestIdentityAndTransport(t *testing.T) {
 					r.Extra = nil
 				case "wrong MAC":
 					r.IsTsig().OtherData = "bad"
+				case "wrong class":
+					r.IsTsig().Hdr.Class = dns.ClassINET
+				case "wrong TTL":
+					r.IsTsig().Hdr.Ttl = 60
+				case "wildcard identity":
+					authority(t, q, r, []dns.RR{parseRR(t, `*.example.org. 60 IN TXT "test"`)})
 				case "opcode":
 					r.Opcode = dns.OpcodeNotify
 				case "question":

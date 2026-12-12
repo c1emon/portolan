@@ -76,7 +76,8 @@ func (a *Adapter) exchange(ctx context.Context, q *dns.Msg) (*dns.Msg, error) {
 	}
 	// ExchangeContext verifies a MAC only when a TSIG is present.
 	sig := r.IsTsig()
-	if sig == nil || sig.Hdr.Name != a.key || !strings.EqualFold(sig.Algorithm, dns.HmacSHA256) || sig.Error != 0 || sig.OrigId != q.Id || sig.Fudge > 300 {
+	if sig == nil || sig.Hdr.Name != a.key || sig.Hdr.Class != dns.ClassANY || sig.Hdr.Ttl != 0 ||
+		!strings.EqualFold(sig.Algorithm, dns.HmacSHA256) || sig.Error != 0 || sig.OrigId != q.Id || sig.Fudge > 300 {
 		return nil, errors.New("missing or invalid response TSIG")
 	}
 	for _, rr := range r.Extra[:len(r.Extra)-1] {
@@ -103,29 +104,45 @@ func (a *Adapter) query(ctx context.Context, name string, typ uint16) ([]dns.RR,
 		return nil, false, fmt.Errorf("untrusted %s %s response (AA=%t rcode=%d)", name, dns.TypeToString[typ], r.Authoritative, r.Rcode)
 	}
 	var out []dns.RR
+	following := false
 	for _, rr := range r.Answer {
 		h := rr.Header()
+		if h.Rrtype == dns.TypeDNAME && dns.IsSubDomain(h.Name, name) {
+			return nil, false, fmt.Errorf("possible DNAME synthesis for %s", name)
+		}
 		if !strings.EqualFold(h.Name, name) {
 			continue
 		}
 		if h.Class != dns.ClassINET || h.Rrtype != typ && h.Rrtype != dns.TypeCNAME {
 			return nil, false, fmt.Errorf("unexpected answer for %s", name)
 		}
-		if h.Rrtype != dns.TypeCNAME && r.Rcode != dns.RcodeSuccess {
+		if h.Rrtype == typ && r.Rcode != dns.RcodeSuccess {
 			return nil, false, errors.New("contradictory NXDOMAIN")
 		}
+		if len(out) > 0 && h.Rrtype != out[0].Header().Rrtype {
+			return nil, false, fmt.Errorf("mixed alias and business answers for %s", name)
+		}
+		following = h.Rrtype != typ
 		out = append(out, rr)
 	}
-	if len(out) > 0 {
+	// A, AAAA or NS lookups may follow an alias across zones. Authority
+	// metadata and NXDOMAIN then refer to its target, not the owner.
+	if following {
 		return out, false, nil
 	}
 	soa := false
 	for _, rr := range r.Ns {
 		h := rr.Header()
-		if h.Rrtype == dns.TypeNS || h.Rrtype == dns.TypeSOA && (soa || h.Class != dns.ClassINET || !strings.EqualFold(h.Name, a.zone)) {
+		if h.Rrtype != dns.TypeNS && h.Rrtype != dns.TypeSOA {
+			continue
+		}
+		if h.Class != dns.ClassINET || !strings.EqualFold(h.Name, a.zone) || h.Rrtype == dns.TypeSOA && soa {
 			return nil, false, fmt.Errorf("referral or foreign SOA for %s", name)
 		}
 		soa = soa || h.Rrtype == dns.TypeSOA
+	}
+	if len(out) > 0 {
+		return out, false, nil
 	}
 	if !soa || len(r.Answer) > 0 {
 		return nil, false, fmt.Errorf("unproven negative answer for %s", name)
@@ -140,6 +157,10 @@ func (a *Adapter) Scope(ctx context.Context) (string, error) {
 	}
 	if len(records) != 1 || records[0].Header().Rrtype != dns.TypeSOA {
 		return "", errors.New("expected one authoritative apex SOA")
+	}
+	// An absent identity owner could otherwise inherit a wildcard TXT.
+	if err := a.checkWildcard(ctx, a.zone); err != nil {
+		return "", err
 	}
 	records, _, err = a.query(ctx, "_portolan-id."+a.zone, dns.TypeTXT)
 	if err != nil {

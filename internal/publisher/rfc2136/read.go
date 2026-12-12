@@ -26,8 +26,19 @@ func ancestors(host, zone string) []string {
 	return names
 }
 
+func (a *Adapter) checkWildcard(ctx context.Context, parent string) error {
+	_, absent, err := a.query(ctx, "*."+parent, dns.TypeNS)
+	if err != nil {
+		return err
+	}
+	if !absent {
+		return fmt.Errorf("cannot exclude wildcard synthesis under %s", parent)
+	}
+	return nil
+}
+
 func (a *Adapter) checkPath(ctx context.Context, host string) error {
-	checked := map[string]bool{}
+	checked := map[string]bool{a.zone: true} // Scope already checked the apex wildcard.
 	for _, name := range ancestors(host, a.zone) {
 		rr, _, err := a.query(ctx, name, dns.TypeNS)
 		if err != nil {
@@ -43,12 +54,8 @@ func (a *Adapter) checkPath(ctx context.Context, host string) error {
 			continue
 		}
 		checked[parent] = true
-		_, absent, err := a.query(ctx, "*."+parent, dns.TypeNS)
-		if err != nil {
+		if err := a.checkWildcard(ctx, parent); err != nil {
 			return err
-		}
-		if !absent {
-			return fmt.Errorf("cannot exclude wildcard synthesis under %s", parent)
 		}
 	}
 	return nil
