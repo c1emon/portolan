@@ -48,10 +48,15 @@ type Platform struct {
 	Bindings       []Binding
 }
 type Claim struct {
-	Source string
+	Source        string
+	BackendObject string
 	p.Declaration
 }
-type Reference struct{ Source, Object, Parent, Policy, Gateway, Listener, EntranceID, Path string }
+type Reference struct {
+	Source, Object, Parent, Policy, Gateway, Listener, EntranceID, Path string
+	Backend, BackendObject                                              string        `json:",omitempty"`
+	BackendOwner                                                        BackendSource `json:",omitzero"`
+}
 
 func (c Claim) Reference(policy string) Reference {
 	return Reference{Source: c.Source, Object: c.Object, Parent: c.Parent, Policy: policy, Gateway: c.Gateway, Listener: c.Listener, EntranceID: c.EntranceID, Path: c.Path}
@@ -287,8 +292,13 @@ func (f Platform) Resolve(c Claim, name string) ([]Intent, error) {
 			}
 			groups[v.Type] = append(groups[v.Type], v)
 		}
+		ref := c.Reference(name)
+		if t.Type == "rfc2136" && c.Backend != "" {
+			ref.Backend, ref.BackendObject = c.Backend, c.BackendObject
+			ref.BackendOwner = f.BackendSources[c.Backend]
+		}
 		for typ, set := range groups {
-			out = append(out, Intent{Target: id, Host: c.Host, Type: typ, Mode: pol.Mode, DependsOn: o.DependsOn, Zone: t.Zone, View: t.View, Values: set, Refs: []Reference{c.Reference(name)}})
+			out = append(out, Intent{Target: id, Host: c.Host, Type: typ, Mode: pol.Mode, DependsOn: o.DependsOn, Zone: t.Zone, View: t.View, Values: set, Refs: []Reference{ref}})
 		}
 	}
 	return out, nil
