@@ -30,7 +30,7 @@ publications: []
 
 ## 从已有 Sea 配置升级
 
-保存升级前配置和数据库备份，先升级 Controller。在 Sea 原有 Gateway 与监听器绑定上指定唯一入口，并配置两个来源的后端定义权及引用权。Controller 在一次数据库更新中迁移归属、清单及恢复记录。再升级 Sea Agent，保留原有来源 ID 和数据库，配置 `gatewayBackends`，最后启动 File Agent。恢复旧版本时使用升级前的数据库及配置，先核对目标现状。
+使用配套版本的 Controller、Agent 和 CLI，升级前按 [升级说明](../../docs/publisher-contract.md) 核清旧状态。Sea 和 File 必须绑定同一逻辑入口，分别授予定义权和引用权。
 
 如果 Sea 已拥有 blog.example.com，先让 File 提交同名声明，确认所选入口、后端和策略后执行显式移交。设好 `PORTOLAN_URL` 与 `PORTOLAN_ADMIN_TOKEN` 后运行：
 

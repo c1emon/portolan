@@ -10,7 +10,7 @@ Controller 为每个目标对象保存其来源、期望值、最近观测、当
 | --- | --- |
 | 只读观测失败 | 显示现状未知及上次观测时间；等待重新读取，保留受管清单。 |
 | 目标明确拒绝写入 | 记录未写入及原因。配置或权限错误等待修正，可恢复的临时错误按策略重试。 |
-| 请求已发出，响应中断 | 标记写入结果未知，先读回。已确认同一受管对象生效时补记成功。首次创建回执丢失后，若只有同值证据，保留待接管状态并阻止依赖步骤；仅在归属明确且授权有效时继续写入或清理。 |
+| 请求已发出，响应中断 | 标记写入结果未知，先读回。已确认同一受管对象生效时补记成功。首次创建回执丢失后，若只有同值证据，保留待核清状态并阻止依赖步骤；仅在归属明确且授权有效时继续写入或清理。 |
 | 配置已写入，加载或验证未完成 | 保留已完成步骤和待验证原因，依赖此结果的步骤继续等待。重新观测后只补尚未完成的步骤。 |
 | 核对生效状态成功 | 完成该对象的动作并放行依赖步骤。删除时须确认受管条目已移除，才释放清单中的归属。 |
 | 同名对象未接管，或无法确认归属 | 列出冲突对象，暂停该项写入；独立对象继续处理。 |
@@ -49,7 +49,7 @@ DNS 类型切换按同一名称记录部分进度；恢复时先读回，再按�
 
 ### 中断、切换和退役
 
-Controller 在发送前持久化前后像及确认范围。写入后须回读整个相关集合，包括保留的成员和标记。超时或响应验签失败按结果未知处理，明确接受但无法回读时保留待验证状态。重启后核对完整后像才补记成功，仍为前像时按最新授权重算。无法核对的记录、缺失或改绑的证明、陌生标记都需暂停并核查，禁止自动接管、删除或遗忘。仅在受管值及标记均确认消失且无未决歧义时才能重建或释放归属。
+Controller 在发送前持久化前后像及确认范围。写入后须回读整个相关集合，包括保留的成员和标记。超时或响应验签失败按结果未知处理，明确接受但无法回读时保留待验证状态。重启后核对完整后像才补记成功，仍为前像时按最新授权重算，首次创建未知时不得仅凭一次空读重发。无法核对的记录、缺失或改绑的证明、陌生标记都需暂停并核查，禁止自动接管、删除或遗忘。仅在受管值及标记均确认消失且无未决歧义时才能重建或释放归属。
 
 地址直接切至 CNAME 时，Controller 会在删除前阻塞。先核查完整区域，包括同名 TXT、MX 等，安排切换空窗。独立撤回所有地址引用并确认清空后再声明别名，创建仍由名称空闲前置条件保护。
 
@@ -70,20 +70,25 @@ targets:
   cf-main:
     type: cloudflare
     zone: example.com
-    credentialRef: cf-main-api
     defaults:
       record: {mode: cname, target: edge.example.net}
-      ttl: auto
+      ttl: 1
       proxied: true
 policies:
   edge-direct:
+    mode: auto
     targets:
       cf-main:
         proxied: false
+backendSources:
+  sea-gateway: {source: sea, gateway: gateway/public}
 bindings:
   - source: sea
     gateway: gateway/public
     listener: app-https
+    entrance: edge
+    defaultBackend: sea-gateway
+    allowedBackends: [sea-gateway]
     defaultPolicy: edge-direct
     allowedPolicies: [edge-direct]
 ```
@@ -104,3 +109,43 @@ spec:
 ```
 
 假设监听器允许该域名，且该路由已被接受，计划应列出 `cf-main` 上的 `blog.example.com CNAME edge.example.net`，TTL 为自动、代理关闭。应用只引用策略；其他获准策略仍可让同一目标发布 A/AAAA，或组合 Caddy 和 RFC 2136。
+
+## 协同升级与退役
+
+先备份配置和数据库，用旧实例核清未决写入。协议 Format 3 要求 Ready、Waiting、Backends 三个数组始终存在，清空使用 []。声明只引用后端，禁止携带 Addresses 或 Port。File 和 Nacos 仍按原 YAML 文档校验。Gateway Agent 必须配置非空且一一对应的 gatewayBackends，平台绑定须提供 entrance、defaultBackend、allowedBackends、允许的默认策略及唯一 backendSources 定义方。参见 examples/sea 和 examples/file。
+
+不混用旧 Agent、Controller、CLI。不能解释的旧库拒绝启动，不自动重置。已有受管目标应先用旧实例按原授权受控退役并验证清单、记录和证明均已解除，再启用新库。回退前核对外部变化并恢复配套配置、组件和库。活动策略 targets 不得省略或为空，整项退役使用 retired: true 并保留 mode 和清理所需连接。
+
+## 归属、恢复和核清
+
+补齐绑定后，原先被拒绝的声明需要来源重新上报才会生效，可以重放同版本、同内容的快照。某个 RFC 2136 目标校验失败时，该目标保留上次有效的后端身份和清理授权，仍可收紧为手动清理。其他合法目标独立处理。
+
+首次写入前预留逻辑入口和域名，验证后确认归属。普通归属须在无争用、未决动作结算且专属对象清理和共享引用解除后释放。争用期间即便原来源退出也冻结发布。核对目的来源已获授权且就绪后用 `portolan transfer edge/blog.example.com sea infra-file` 移交。显式移交不会自动回授。清理使用最后有效授权，手动模式请重新查看计划逐项确认。
+
+首次创建回执未知时先查看 plan 的 Attempt、Refs、Scope 和 Seen，核实目标侧请求是否已经终结。一次空读或等待超时均不够。原声明已撤回且只有一个明确的未受管对象或对象及证明均缺失时，管理员核实请求终结、无需认领后才可执行 `portolan resolve-unowned "$confirmation"`（POST /resolve-unowned）。它只解除该次本地占用，既不取得对象也不写目标。恢复原证明时按最新授权清理。新库遇到陌生 RFC 2136 TXT 即使业务值已消失也须暂停，恢复可匹配的库或由旧实例受控退役。禁止直接删除标记、接管或核销。无关联标记且无矛盾证据的同值手工记录才可明确接管。
+
+同名可共存地址先验证新增成员，再移除退出成员。Cloudflare 不同值手工成员的按 ID 接管选项与独立创建分开，同值须显式接管。Cloudflare 地址与 CNAME 互换以及 RFC 2136 别名转地址，每次删除前重新核对入口和名称冲突。互斥切换可能短暂中断，删除确认不包含后续新增。RFC 2136 地址转别名必须先独立撤回地址。
+
+## 执行结果与脚本
+
+`apply`、`adopt`、`resolve-unowned` 使用 plan 中各自的确认值。只有所选步骤已验证才返回 HTTP 200 和 CLI 退出码 0。JSON 中的 `Receipt.Step`、`Receipt.Action` 和 `Receipt.Result` 表示本次操作，`Steps` 和 `Confirmations` 是下一轮计划。接管只确认登记归属，核清只确认本地解除。
+
+| HTTP | Result.Status | 处理 |
+| --- | --- | --- |
+| 200 | verified | 可继续检查下一步 |
+| 409 | ownership conflict | 核对归属和最新差异，再取确认值 |
+| 502 | not written | 目标拒写，核对权限和前置条件 |
+| 503 | write unknown | 核实请求是否终结及原操作证明 |
+| 503 | written, verification pending | 恢复可观测性后重新读取 |
+
+身份失效、持久化错误、无效或截断的响应也会非零退出。自动调和按目标、对象、动作和结果记录失败。先查看 plan 核对未完成动作，再决定是否需要重新确认。授权、后端、定义方、依赖或引用生命周期变化后即使值恢复，也应使用最新确认值。
+
+```sh
+# confirmation 来自已人工核对的 apply 步骤
+if result=$(portolan apply "$confirmation"); then
+    printf '%s\n' "$result" | jq -e '.Receipt.Result.Status == "verified"'
+else
+    echo '操作未完成，请核查计划和目标侧回执' >&2
+    exit 1
+fi
+```
