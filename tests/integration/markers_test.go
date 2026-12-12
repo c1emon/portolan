@@ -463,3 +463,63 @@ func TestMarkerFailureLeavesIndependentTargetsRunning(t *testing.T) {
 		t.Fatal("retry after authoritative preimage", s)
 	}
 }
+
+func publishedAlias(t *testing.T) (*lab, *markerTarget) {
+	t.Helper()
+	l, a := markerLab(t)
+	l.policy(func(p *plan.Policy) {
+		p.Targets["internal"] = plan.Options{Record: &plan.Record{Mode: "cname", Target: "edge.example.net"}}
+	})
+	l.accept(snap(1, route()))
+	l.run()
+	if len(a.records[host]) != 1 || a.records[host][0].Type != "CNAME" {
+		t.Fatal("initial alias not published")
+	}
+	return l, a
+}
+
+func TestMarkerAliasReplacementWaitsForEntrance(t *testing.T) {
+	for _, withdraw := range []bool{false, true} {
+		l, a := publishedAlias(t)
+		l.targets["edge"].pending = true
+		l.policy(func(p *plan.Policy) { p.Targets["internal"] = plan.Options{DependsOn: "edge"} })
+		l.run()
+		if a.writes != 1 || len(a.records[host]) != 1 {
+			t.Fatal("alias removed before replacement entrance was verified")
+		}
+		s := l.step("internal", "CNAME")
+		if s.Action != "wait" || !strings.Contains(s.Reason, "edge") {
+			t.Fatal(s)
+		}
+		if withdraw {
+			l.accept(snap(2))
+			l.run()
+			if len(a.records[host]) != 0 {
+				t.Fatal("standalone withdrawal blocked")
+			}
+		} else {
+			l.targets["edge"].pending = false
+			l.run()
+			if len(a.records[host]) != 2 || l.step("internal", "A").Action != "none" || l.step("internal", "AAAA").Action != "none" {
+				t.Fatal("dual stack replacement did not resume")
+			}
+		}
+	}
+}
+
+func TestMarkerAliasDeleteBindsReplacement(t *testing.T) {
+	l, a := publishedAlias(t)
+	l.policy(func(p *plan.Policy) { p.Mode = "manual"; p.Targets["internal"] = plan.Options{} })
+	old := controller.Confirmation(l.step("internal", "CNAME"))
+	d := route()
+	d.Addresses = []string{"192.0.2.1", "2001:db8::99"}
+	l.accept(snap(2, d))
+	if _, err := l.engine.Run(l.ctx, old); err == nil || a.writes != 1 {
+		t.Fatal("old approval removed alias for changed replacement")
+	}
+	l.restart()
+	fresh := controller.Confirmation(l.step("internal", "CNAME"))
+	if _, err := l.engine.Run(l.ctx, fresh); err != nil || a.writes != 2 || len(a.records[host]) != 0 {
+		t.Fatal("fresh approval must only remove alias", err)
+	}
+}

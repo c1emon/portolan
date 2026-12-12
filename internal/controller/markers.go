@@ -20,6 +20,35 @@ func (c *Engine) settle(r plan.Report) error {
 	return c.save()
 }
 
+// A standalone withdrawal needs no live entrance. When a CNAME is being
+// replaced, its removal is the first write of the migration. Bind that
+// decision to all replacement addresses, including their current grants.
+func guardAliasReplacements(r *plan.Report) {
+	for n, old := range r.Steps {
+		if old.Scope == "" || old.Type != "CNAME" || old.Action != "delete" {
+			continue
+		}
+		step := &r.Steps[n]
+		h := sha256.New()
+		h.Write([]byte(old.PolicyDigest))
+		for _, next := range r.Steps {
+			if next.Target != old.Target || next.Host != old.Host || next.Want == nil || next.Type == "CNAME" {
+				continue
+			}
+			if !dependencies(next, *r) {
+				step.Action = "wait"
+				step.Reason = "retain CNAME until replacement entrance is verified: " + next.DependsOn
+				break
+			}
+			if next.Mode == "manual" {
+				step.Mode = "manual"
+			}
+			h.Write([]byte(memberConfirmation(next)))
+			step.PolicyDigest = fmt.Sprintf("%x", h.Sum(nil))
+		}
+	}
+}
+
 // Steps are sorted by stable inventory key. Bind every member and the
 // verified entrance observation to the same confirmation.
 func groupConfirmations(r *plan.Report) {

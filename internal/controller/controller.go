@@ -157,6 +157,7 @@ func (c *Engine) calculate(ctx context.Context) plan.Report {
 			report.Steps[n].Reason = "waiting for verified entrance " + step.DependsOn
 		}
 	}
+	guardAliasReplacements(&report)
 	groupConfirmations(&report)
 	return report
 }
