@@ -103,6 +103,7 @@ func Build(in Input) Report {
 	recoverMarkers(&in, &report)
 	expected := map[string]Item{}
 	held := map[string]string{}
+	blocked := map[string]string{}
 	waitingGroups := map[string]string{}
 	groups := map[string]Intent{}
 	currentPolicies := map[Association]string{}
@@ -155,7 +156,12 @@ func Build(in Input) Report {
 		pending := in.PendingBackends[association]
 		var intents []Intent
 		if pending == "" {
-			intents, e = in.Platform.Resolve(c, name)
+			intents, e = in.Platform.resolve(c, name, func(target string, err error) {
+				// Missing intents for an invalid DNS owner are not withdrawals.
+				// Hold all records for that owner, including other references.
+				blocked[Group(target, c.Host)] = err.Error()
+				report.Issues = append(report.Issues, fmt.Sprintf("%s %s %s target %s: %v", c.Source, c.Object, c.Host, target, err))
+			})
 			if e != nil {
 				hold(c, e.Error(), false)
 				continue
@@ -296,7 +302,6 @@ func Build(in Input) Report {
 		}
 		desiredKinds[name] = k
 	}
-	blocked := map[string]string{}
 	for k, i := range expected {
 		g := Group(i.Target, i.Host)
 		if why := held[k]; why != "" {

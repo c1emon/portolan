@@ -259,6 +259,40 @@ func (f Platform) Validate(caps map[string][]string) error {
 	return nil
 }
 func (f Platform) Resolve(c Claim, name string) ([]Intent, error) {
+	// Ownership transfer requires every destination target to be valid.
+	return f.resolve(c, name, nil)
+}
+
+func targetGroups(c Claim, t Target, o Options) (map[string][]pub.Value, error) {
+	if t.Type != "caddy" && c.Host != t.Zone && !strings.HasSuffix(c.Host, "."+t.Zone) {
+		return nil, fmt.Errorf("name outside target zone")
+	}
+	if t.Type == "rfc2136" {
+		if err := rfc2136.ValidateHost(c.Host, t.Zone); err != nil {
+			return nil, err
+		}
+	}
+	if t.Type == "caddy" && c.Port != 0 {
+		t.Port = c.Port
+	}
+	vs, err := values(t, o, c.Addresses)
+	if err != nil {
+		return nil, err
+	}
+	groups := map[string][]pub.Value{}
+	for _, v := range vs {
+		if t.Type == "rfc2136" && c.Host == t.Zone && v.Type == "CNAME" {
+			return nil, fmt.Errorf("RFC 2136 zone apex cannot be a CNAME")
+		}
+		if v.Type == "CNAME" && v.Data == c.Host {
+			return nil, fmt.Errorf("CNAME points to itself")
+		}
+		groups[v.Type] = append(groups[v.Type], v)
+	}
+	return groups, nil
+}
+
+func (f Platform) resolve(c Claim, name string, holdDNS func(string, error)) ([]Intent, error) {
 	pol := f.Policies[name]
 	if pol.Retired {
 		return nil, nil
@@ -266,31 +300,14 @@ func (f Platform) Resolve(c Claim, name string) ([]Intent, error) {
 	var out []Intent
 	for id, over := range pol.Targets {
 		t := f.Targets[id]
-		if t.Type != "caddy" && c.Host != t.Zone && !strings.HasSuffix(c.Host, "."+t.Zone) {
-			return nil, fmt.Errorf("name outside target zone")
-		}
-		if t.Type == "rfc2136" {
-			if err := rfc2136.ValidateHost(c.Host, t.Zone); err != nil {
-				return nil, err
-			}
-		}
 		o := Merge(t.Defaults, over)
-		if t.Type == "caddy" && c.Port != 0 {
-			t.Port = c.Port
-		}
-		vs, e := values(t, o, c.Addresses)
-		if e != nil {
-			return nil, e
-		}
-		groups := map[string][]pub.Value{}
-		for _, v := range vs {
-			if t.Type == "rfc2136" && c.Host == t.Zone && v.Type == "CNAME" {
-				return nil, fmt.Errorf("RFC 2136 zone apex cannot be a CNAME")
+		groups, err := targetGroups(c, t, o)
+		if err != nil {
+			if t.Type == "rfc2136" && holdDNS != nil {
+				holdDNS(id, err)
+				continue
 			}
-			if v.Type == "CNAME" && v.Data == c.Host {
-				return nil, fmt.Errorf("CNAME points to itself")
-			}
-			groups[v.Type] = append(groups[v.Type], v)
+			return nil, err
 		}
 		ref := c.Reference(name)
 		if t.Type == "rfc2136" && c.Backend != "" {
