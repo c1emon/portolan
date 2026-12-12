@@ -41,6 +41,11 @@ type State struct {
 }
 type Engine struct {
 	mu             sync.Mutex
+	busy           map[string]bool
+	epoch          map[string]uint64
+	beforeSend     func()
+	health         *monitor
+	connections    map[string]pub.Adapter
 	tokens         map[string]string
 	revision       uint64
 	configRevision uint64
@@ -52,7 +57,7 @@ type Engine struct {
 }
 
 func Open(db store.DB) (*Engine, error) {
-	c := &Engine{db: db, state: State{PreviousOwners: map[string]string{}, Sources: map[string]Source{}, Inventory: map[string]plan.Item{}, Owners: map[string]string{}, Scopes: map[string]string{}, Bindings: map[string]string{}, Migrations: map[string][]plan.Item{}}}
+	c := &Engine{health: newMonitor(), busy: map[string]bool{}, epoch: map[string]uint64{}, db: db, state: State{PreviousOwners: map[string]string{}, Sources: map[string]Source{}, Inventory: map[string]plan.Item{}, Owners: map[string]string{}, Scopes: map[string]string{}, Bindings: map[string]string{}, Migrations: map[string][]plan.Item{}}}
 	if err := db.Load("controller", &c.state); err != nil {
 		return nil, err
 	}
@@ -182,14 +187,21 @@ func waiting(s p.Snapshot, d p.Declaration) bool {
 // coherent generation when a configuration or a snapshot overtakes us.
 func (c *Engine) calculate(ctx context.Context) plan.Report {
 	for {
+		c.syncRound(ctx)
 		rev := c.revision
-		view := Engine{state: c.state, platform: c.platform, adapters: c.adapters, storageErr: c.storageErr}
+		gen := c.configRevision
+		view := Engine{health: c.health, busy: maps.Clone(c.busy), state: c.state, platform: c.platform, adapters: c.adapters, storageErr: c.storageErr}
 		view.state.Inventory = maps.Clone(c.state.Inventory)
 		view.state.Owners = maps.Clone(c.state.Owners)
 		view.state.Sources = maps.Clone(c.state.Sources)
 		c.mu.Unlock()
 		r := view.observe(ctx)
 		c.mu.Lock()
+		if gen != c.configRevision {
+			if cache, _ := ctx.Value(roundKey{}).(*round); cache != nil {
+				clear(cache.targets)
+			}
+		}
 		if rev == c.revision || ctx.Err() != nil {
 			return r
 		}
@@ -233,12 +245,21 @@ func (c *Engine) observeTargets(ctx context.Context, in plan.Input) plan.Report 
 		add(i.Target, i.Host)
 	}
 	for g, n := range names {
+		if cache, _ := ctx.Value(roundKey{}).(*round); cache != nil && cache.only != "" && cache.only != n[0] {
+			in.Errors[g] = "awaiting observation"
+			continue
+		}
+		if c.busy[c.state.Scopes[n[0]]] {
+			in.Errors[g] = "operation in progress"
+			continue
+		}
 		a := c.adapters[n[0]]
 		if a == nil {
 			in.Errors[g] = "target unavailable"
 			continue
 		}
-		scope, e := a.Scope(ctx)
+		o := c.health.observe(ctx, n[0], a)
+		scope, e := o.scope, o.err
 		if e != nil || scope != c.state.Scopes[n[0]] {
 			in.Errors[g] = "target identity unconfirmed"
 			if e != nil && c.platform.Targets[n[0]].Type == "rfc2136" {
@@ -246,7 +267,7 @@ func (c *Engine) observeTargets(ctx context.Context, in plan.Input) plan.Report 
 			}
 			continue
 		}
-		v, e := a.Read(ctx, n[1])
+		v, e := o.get(n[1])
 		if e != nil {
 			in.Errors[g] = e.Error()
 			continue
@@ -280,6 +301,7 @@ func (c *Engine) observeTargets(ctx context.Context, in plan.Input) plan.Report 
 			}
 		}
 	}
+	c.recovery(&report)
 	bindDNSRemovals(&report)
 	groupConfirmations(&report)
 	return report
@@ -287,7 +309,7 @@ func (c *Engine) observeTargets(ctx context.Context, in plan.Input) plan.Report 
 func (c *Engine) Plan(ctx context.Context) plan.Report {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.calculate(ctx)
+	return c.calculate(newRound(ctx))
 }
 func Confirmation(s plan.Step) string {
 	if s.RRset != "" {
@@ -442,6 +464,7 @@ func (c *Engine) adopt(ctx context.Context, token string, selected *plan.Receipt
 			if err != nil {
 				return err
 			}
+			c.outcome(s, result)
 			if result.Status != pub.Verified {
 				return executionError{receipt(s, result)}
 			}
@@ -491,15 +514,26 @@ func (c *Engine) Run(ctx context.Context, confirmation string) (plan.Report, err
 	return c.run(ctx, confirmation, nil)
 }
 func (c *Engine) run(ctx context.Context, confirmation string, refresh func()) (plan.Report, error) {
+	if refresh != nil {
+		refresh()
+	}
+	ctx = newRound(ctx)
 	attempted := map[string]bool{}
+	if confirmation == "" {
+		if err := c.independent(ctx, attempted); err != nil {
+			return plan.Report{}, err
+		}
+	}
+	return c.steps(ctx, confirmation, attempted)
+}
+func (c *Engine) steps(ctx context.Context, confirmation string, attempted map[string]bool) (plan.Report, error) {
+	cache := ctx.Value(roundKey{}).(*round)
 
 	for {
 		if e := ctx.Err(); e != nil {
 			return plan.Report{}, e
 		}
-		if refresh != nil {
-			refresh()
-		}
+
 		c.mu.Lock()
 		if c.storageErr != nil {
 			e := c.storageErr
@@ -521,6 +555,9 @@ func (c *Engine) run(ctx context.Context, confirmation string, refresh func()) (
 		}
 		progress := false
 		for _, s := range r.Steps {
+			if cache.only != "" && s.Target != cache.only || c.busy[c.state.Scopes[s.Target]] {
+				continue
+			}
 			k := s.Key()
 			// A previously persisted transfer can predate atomic reference
 			// replacement. Keep recovered cleanup authority even in manual mode.
@@ -536,6 +573,7 @@ func (c *Engine) run(ctx context.Context, confirmation string, refresh func()) (
 				continue
 			}
 			if s.Action == "none" {
+				c.outcome(s, pub.Result{Status: pub.Verified})
 				i := s.Item
 				i.RemoteID = s.MemberID
 				i.Confirmed = i.Want
@@ -572,16 +610,27 @@ func (c *Engine) run(ctx context.Context, confirmation string, refresh func()) (
 				if Confirmation(s) != confirmation && !finishDelete {
 					continue
 				}
-			} else if s.Mode != "auto" && !finishDelete {
+			} else if (s.Mode != "auto" || c.paused(s)) && !finishDelete {
 				continue
 			}
 			attempted[attemptKey] = true
 			progress = true
-			result, err := c.execute(ctx, s, r)
+			result, err := func() (pub.Result, error) {
+				defer func() {
+					if v := recover(); v != nil {
+						c.mu.Unlock()
+						panic(v)
+					}
+				}()
+				return c.execute(ctx, s, r)
+			}()
+			invalidate(ctx, s.Target, s.Host)
+			cache.epochs[s.Target] = c.epoch[s.Target]
 			if err != nil {
 				c.mu.Unlock()
 				return r, err
 			}
+			c.outcome(s, result)
 			if confirmation != "" && Confirmation(s) == confirmation {
 				updated := c.calculate(ctx)
 				updated.Receipt = receipt(s, result)
@@ -591,12 +640,10 @@ func (c *Engine) run(ctx context.Context, confirmation string, refresh func()) (
 				}
 				return updated, nil
 			}
-			if result.Status != pub.Verified {
-				reportFailure(s, result)
-			}
+
 			break
 		}
-		if !progress {
+		if !progress && cache.only == "" {
 			for name := range c.state.Migrations {
 				complete := true
 				for _, s := range r.Steps {

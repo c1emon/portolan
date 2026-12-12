@@ -189,8 +189,13 @@ func (c *Engine) mutateDNS(ctx context.Context, s plan.Step, r plan.Report) (pub
 	if err := c.save(); err != nil {
 		return pub.Result{}, err
 	}
-	result = send()
+	result = c.dispatch(ctx, s, send)
 	for key, item := range pending {
+		current := c.state.Inventory[key]
+		if current.Attempt != item.Attempt {
+			return result, fmt.Errorf("DNS operation evidence changed")
+		}
+		item.Refs = current.Refs
 		item.Last = result
 		switch result.Status {
 		case pub.Verified:

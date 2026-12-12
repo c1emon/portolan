@@ -63,7 +63,8 @@ func (c *Engine) configure(ctx context.Context, f plan.Platform, ad map[string]p
 	var offline []string
 	for id, a := range ad {
 		target := f.Targets[id]
-		scope, err := a.Scope(ctx)
+		p := c.health.identity(ctx, id, a)
+		scope, err := p.scope, p.err
 		if err != nil || scope == "" {
 			if !starting {
 				if err != nil && target.Type == "rfc2136" {
@@ -161,6 +162,7 @@ func (c *Engine) configure(ctx context.Context, f plan.Platform, ad map[string]p
 	}
 	// Keep accepted entrance identities isolated from candidate binding edits.
 	f.Bindings = slices.Clone(f.Bindings)
+	c.connections = maps.Clone(ad)
 	c.platform, c.adapters = f, active
 	c.configRevision++
 	if tokens != nil {

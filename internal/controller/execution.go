@@ -4,7 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
-	"log"
+
 	"time"
 
 	"github.com/c1emon/portolan/internal/plan"
@@ -31,6 +31,10 @@ retry:
 	if send == nil && generation == c.configRevision {
 		return nil, result
 	}
+	if generation != c.configRevision {
+		invalidate(ctx, s.Target, "")
+	}
+	invalidate(ctx, s.DependsOn, "")
 	r := c.calculate(ctx)
 	if !c.allowed(ctx) {
 		return nil, pub.Result{Status: pub.Conflict, Reason: "authorization revoked"}
@@ -85,7 +89,32 @@ func (c *Engine) execute(ctx context.Context, s plan.Step, r plan.Report) (pub.R
 	if err := c.save(); err != nil {
 		return pub.Result{}, err
 	}
-	result = send()
+	a, scope := c.adapters[i.Target], c.state.Scopes[i.Target]
+	conflicting := false
+	result = c.dispatch(ctx, s, func() pub.Result {
+		out := send()
+		if (out.Status == pub.Written || out.Status == pub.Unknown) && (s.MemberID == "" || out.ID == "" || out.ID == s.MemberID) {
+			if out.ID != "" {
+				i.RemoteID = out.ID
+			}
+			verified := c.health.readback(ctx, a, scope, &i, out)
+			if verified.Status == pub.Conflict {
+				i.Last = out
+				conflicting = true
+			}
+			return verified
+		}
+		return out
+	})
+	current := c.state.Inventory[k]
+	if current.Attempt != i.Attempt {
+		return result, fmt.Errorf("operation evidence changed")
+	}
+	i.Refs = current.Refs
+	if conflicting {
+		c.state.Inventory[k] = i
+		return result, c.save()
+	}
 	if s.MemberID != "" && result.ID != "" && result.ID != s.MemberID {
 		i.Last = pub.Result{Status: pub.Conflict, Reason: "receipt does not match selected member"}
 		c.state.Inventory[k] = i
@@ -94,15 +123,7 @@ func (c *Engine) execute(ctx context.Context, s plan.Step, r plan.Report) (pub.R
 	if result.ID != "" {
 		i.RemoteID = result.ID
 	}
-	if result.Status == pub.Written || result.Status == pub.Unknown {
-		before := result
-		result = c.readback(ctx, &i, result)
-		if result.Status == pub.Conflict {
-			i.Last = before
-			c.state.Inventory[k] = i
-			return result, c.save()
-		}
-	}
+
 	i.Last = result
 	if result.Status == pub.Verified && i.Want == nil {
 		delete(c.state.Inventory, k)
@@ -113,14 +134,15 @@ func (c *Engine) execute(ctx context.Context, s plan.Step, r plan.Report) (pub.R
 }
 
 // Settle the exact dispatched operation, independently of the next plan.
-func (c *Engine) readback(ctx context.Context, i *plan.Item, result pub.Result) pub.Result {
-	a := c.adapters[i.Target]
-	scope, err := a.Scope(ctx)
-	if err != nil || scope != c.state.Scopes[i.Target] {
+func (m *monitor) readback(ctx context.Context, a pub.Adapter, expected string, i *plan.Item, result pub.Result) pub.Result {
+	ctx = newRound(ctx)
+	o := m.observe(ctx, i.Target, a)
+	scope, err := o.scope, o.err
+	if err != nil || scope != expected {
 		result.Reason = "readback identity unavailable"
 		return result
 	}
-	view, err := a.Read(ctx, i.Host)
+	view, err := o.get(i.Host)
 	if err != nil || view.Pending {
 		result.Reason = "readback pending"
 		return result
@@ -163,8 +185,25 @@ type executionError struct{ *plan.Receipt }
 func (e executionError) Error() string {
 	return fmt.Sprintf("%s %s: %s: %s", e.Step, e.Action, e.Result.Status, e.Result.Reason)
 }
-func reportFailure(s plan.Step, result pub.Result) {
-	// Publisher responses may contain arbitrary text. Log a controlled
-	// classification; detailed evidence remains in the local inventory.
-	log.Printf("publication target=%s object=%s action=%s status=%q reason=operation_incomplete", s.Target, s.Key(), s.Action, result.Status)
+
+// The final cancellation check linearizes dispatch under mu. Nothing waits for
+// transport or readback under the state lock. The caller settles either
+// outcome against the durable attempt before releasing mu.
+func (c *Engine) dispatch(ctx context.Context, s plan.Step, send func() pub.Result) pub.Result {
+	scope := c.state.Scopes[s.Target]
+	if c.beforeSend != nil {
+		c.beforeSend()
+	}
+	if !c.allowed(ctx) {
+		return pub.Result{Status: pub.Rejected, Reason: "not dispatched"}
+	}
+	c.busy[scope] = true
+	c.epoch[s.Target]++
+	c.revision++
+	c.mu.Unlock()
+	result := func() pub.Result { defer c.mu.Lock(); return send() }()
+	delete(c.busy, scope)
+	c.epoch[s.Target]++
+	c.revision++
+	return result
 }
