@@ -220,3 +220,23 @@ func TestFileProviderConfiguration(t *testing.T) {
 		}
 	}
 }
+
+func TestLegacyAgentDatabaseFailsBeforeWatch(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "agent.json")
+	cfg := config.Agent{Provider: "file", Source: "old", Database: filepath.Join(dir, "agent.db")}
+	writeFileConfig(t, path, cfg)
+	db, err := store.Open(cfg.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.Save("snapshot", p.Snapshot{Source: "old", Version: 1, Format: 2, Synced: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err = runAgent(t.Context(), path); err == nil || err.Error() != "incompatible agent database" {
+		t.Fatal(err)
+	}
+}

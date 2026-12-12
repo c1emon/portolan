@@ -119,7 +119,7 @@ func TestAgentKeepsReportingUntilReplacementSyncs(t *testing.T) {
 	}
 	report := func(w *scope, value string) uint64 {
 		t.Helper()
-		w.changes <- publication.Snapshot{Source: "sea", Synced: true, Waiting: []publication.Pending{{Ref: publication.Ref{Object: "apps/site", Parent: "edge/public"}, Reason: value}}}
+		w.changes <- publication.Snapshot{Format: publication.IndependentFormat, Source: "sea", Synced: true, Waiting: []publication.Pending{{Ref: publication.Ref{Object: "apps/site", Parent: "edge/public"}, Reason: value}}}
 		select {
 		case got := <-reports:
 			if got.Waiting[0].Reason != value {

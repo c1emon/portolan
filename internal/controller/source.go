@@ -15,13 +15,11 @@ func accepted(f plan.Platform, old Source, s p.Snapshot) Source {
 	next := Source{Snapshot: s}
 	rejected := map[p.Ref]bool{}
 	for _, d := range s.Ready {
-		if s.Format == p.IndependentFormat {
-			cl := plan.Claim{Source: s.Source, Declaration: d}
-			if _, err := f.Select(cl); err != nil {
-				next.Issues = append(next.Issues, fmt.Sprintf("%s %s %s: %v", s.Source, d.Object, d.Host, err))
-				rejected[d.Ref] = true
-				continue
-			}
+		cl := plan.Claim{Source: s.Source, Declaration: d}
+		if _, err := f.Select(cl); err != nil {
+			next.Issues = append(next.Issues, fmt.Sprintf("%s %s %s: %v", s.Source, d.Object, d.Host, err))
+			rejected[d.Ref] = true
+			continue
 		}
 		next.Active = append(next.Active, d)
 	}
@@ -30,22 +28,20 @@ func accepted(f plan.Platform, old Source, s p.Snapshot) Source {
 			next.Active = append(next.Active, d)
 		}
 	}
-	if s.Format == p.IndependentFormat {
-		next.Backends = make(map[string]p.Backend, len(s.Backends))
-		for _, b := range s.Backends {
-			err := b.Validate()
-			if err == nil && !backendAuthorized(f, s.Source, b) {
-				err = fmt.Errorf("backend definition not authorized")
-			}
-			if err != nil {
-				next.Issues = append(next.Issues, fmt.Sprintf("%s backend %s: %v", s.Source, b.Name, err))
-				if previous, ok := old.Backends[b.Name]; ok {
-					next.Backends[b.Name] = previous
-				}
-				continue
-			}
-			next.Backends[b.Name] = b
+	next.Backends = make(map[string]p.Backend, len(s.Backends))
+	for _, b := range s.Backends {
+		err := b.Validate()
+		if err == nil && !backendAuthorized(f, s.Source, b) {
+			err = fmt.Errorf("backend definition not authorized")
 		}
+		if err != nil {
+			next.Issues = append(next.Issues, fmt.Sprintf("%s backend %s: %v", s.Source, b.Name, err))
+			if previous, ok := old.Backends[b.Name]; ok {
+				next.Backends[b.Name] = previous
+			}
+			continue
+		}
+		next.Backends[b.Name] = b
 	}
 	return next
 }
@@ -66,10 +62,7 @@ func (c *Engine) resolvedClaim(source string, d p.Declaration) (plan.Claim, erro
 	}
 	cl.Path = c.state.Sources[source].Snapshot.Path
 	cl.EntranceID = b.Entrance
-	if len(d.Addresses) > 0 {
-		// A legacy declaration, possibly retained across a format upgrade.
-		return cl, nil
-	}
+
 	name, err := b.SelectBackend(d.Backend)
 	if err != nil {
 		return cl, err

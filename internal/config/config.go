@@ -61,21 +61,6 @@ func (a Agent) PollInterval() (time.Duration, error) {
 	return time.Duration(seconds) * time.Second, nil
 }
 
-// SameTargetScopes permits policy and credential-binding updates during an
-// outage when the configured target connections and management scopes match.
-func (c Controller) SameTargetScopes(next Controller) bool {
-	if !reflect.DeepEqual(c.Connections, next.Connections) || len(c.Platform.Targets) != len(next.Platform.Targets) {
-		return false
-	}
-	for id, t := range c.Platform.Targets {
-		n, ok := next.Platform.Targets[id]
-		if !ok || t.Zone != n.Zone || t.Type != n.Type || t.View != n.View {
-			return false
-		}
-	}
-	return true
-}
-
 func Read(path string, out any) error {
 	b, e := os.ReadFile(path)
 	if e != nil {

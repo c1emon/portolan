@@ -81,7 +81,7 @@ func TestWatchToPeriodicRepairAndWithdrawal(t *testing.T) {
 	l.dbpath = filepath.Join(t.TempDir(), "live.db")
 	l.open()
 	api := &controller.API{Engine: l.engine, Wake: make(chan struct{}, 1)}
-	api.SetTokens(map[string]string{"report-token": "sea"})
+	setTokens(l, api, map[string]string{"report-token": "sea"})
 	remote := httptest.NewServer(api)
 	defer remote.Close()
 	agentDB, e := store.Open(filepath.Join(t.TempDir(), "agent.db"))
@@ -110,7 +110,7 @@ func TestWatchToPeriodicRepairAndWithdrawal(t *testing.T) {
 	if e = config.Read("../../examples/sea/agent.json", &settings); e != nil {
 		t.Fatal(e)
 	}
-	reader := gatewayapi.Reader{Source: settings.Source, Namespaces: settings.Namespaces, Core: kfake.NewSimpleClientset(&core.Namespace{ObjectMeta: meta.ObjectMeta{Name: "fxep"}}), Gateway: g}
+	reader := gatewayapi.Reader{GatewayBackends: settings.GatewayBackends, Source: settings.Source, Namespaces: settings.Namespaces, Core: kfake.NewSimpleClientset(&core.Namespace{ObjectMeta: meta.ObjectMeta{Name: "fxep"}}), Gateway: g}
 	ctx, cancel := context.WithCancel(t.Context())
 	reconciled := make(chan error, 1)
 	watched := make(chan error, 1)

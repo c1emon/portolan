@@ -22,8 +22,7 @@ import (
 	p "github.com/c1emon/portolan/internal/publication"
 )
 
-// Exercise the daemon entry point: an offline entrance must not lock out a
-// source or leave the previous automatic policy active after credential rotation.
+// A failed candidate cannot rotate identity independently of its policy.
 func TestControllerReloadWhileTargetOffline(t *testing.T) {
 	var online atomic.Bool
 	var writes, requests atomic.Int32
@@ -54,7 +53,7 @@ func TestControllerReloadWhileTargetOffline(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "controller.json")
 	cfg := config.Controller{Listen: addr, Database: filepath.Join(dir, "controller.db"), AdminCredential: "TEST_ADMIN", SourceCredentials: map[string]string{"sea": "TEST_SOURCE_1"},
-		Platform:    plan.Platform{Targets: map[string]plan.Target{"edge": {Type: "caddy", Port: 443}}, Policies: map[string]plan.Policy{"publish": {Mode: "auto", Targets: map[string]plan.Options{"edge": {}}}}, Bindings: []plan.Binding{{Source: "sea", Gateway: "gw/public", Listener: "https", DefaultPolicy: "publish"}}},
+		Platform:    plan.Platform{BackendSources: map[string]plan.BackendSource{"vip": {Source: "sea", Gateway: "gw/public"}}, Targets: map[string]plan.Target{"edge": {Type: "caddy", Port: 443}}, Policies: map[string]plan.Policy{"publish": {Mode: "auto", Targets: map[string]plan.Options{"edge": {}}}}, Bindings: []plan.Binding{{Source: "sea", Gateway: "gw/public", Listener: "https", DefaultPolicy: "publish", AllowedPolicies: []string{"publish"}, Entrance: "edge", DefaultBackend: "vip", AllowedBackends: []string{"vip"}}}},
 		Connections: map[string]config.Connection{"edge": {URL: edge.URL, Server: "front", Identity: "edge-device", Listen: ":443"}}}
 	writeConfig := func() {
 		b, err := json.Marshal(cfg)
@@ -90,7 +89,7 @@ func TestControllerReloadWhileTargetOffline(t *testing.T) {
 			t.Errorf("controller stopped: %v", err)
 		}
 	}()
-	s := p.Snapshot{Source: "sea", Version: 1, Synced: true, Ready: []p.Declaration{{Ref: p.Ref{Object: "apps/test", Parent: "gw/public:https", Host: "app.example.com"}, Gateway: "gw/public", Listener: "https", Addresses: []string{"192.0.2.1"}}}}
+	s := p.Snapshot{Format: p.IndependentFormat, Waiting: []p.Pending{}, Backends: []p.Backend{{Name: "vip", Gateway: "gw/public", Object: "gw/public", Addresses: []string{"192.0.2.1"}}}, Source: "sea", Version: 1, Synced: true, Ready: []p.Declaration{{Ref: p.Ref{Object: "apps/test", Parent: "gw/public:https", Host: "app.example.com"}, Gateway: "gw/public", Listener: "https", Backend: "vip"}}}
 	body, err := json.Marshal(s)
 	if err != nil {
 		t.Fatal(err)
@@ -144,6 +143,11 @@ func TestControllerReloadWhileTargetOffline(t *testing.T) {
 	delete(cfg.Connections, "legacy")
 	cfg.Platform.Policies["publish"] = plan.Policy{Mode: "manual", Targets: map[string]plan.Options{"edge": {}}}
 	writeConfig()
+	await("offline candidate not checked", func() bool { request("POST", "/snapshot", "old", body); return logs.offline.Load() })
+	if status, _ := request("POST", "/snapshot", "new", body); status != 401 {
+		t.Fatal("offline candidate activated credentials")
+	}
+	online.Store(true)
 	await("credential or manual policy not installed", func() bool {
 		// A duplicate source report also wakes the configuration reader.
 		status, _ := request("POST", "/snapshot", "old", body)
@@ -153,7 +157,6 @@ func TestControllerReloadWhileTargetOffline(t *testing.T) {
 	if status, _ := request("POST", "/snapshot", "new", body); status != 204 {
 		t.Fatalf("replacement credential returned %d", status)
 	}
-	online.Store(true)
 	await("recovered target did not return to the plan", func() bool {
 		_, out := request("GET", "/plan", "admin", nil)
 		return len(out.Steps) == 1 && out.Steps[0].Action == "create"
@@ -163,9 +166,12 @@ func TestControllerReloadWhileTargetOffline(t *testing.T) {
 	}
 }
 
-type reloadLog struct{ rejected, leaked atomic.Bool }
+type reloadLog struct{ rejected, leaked, offline atomic.Bool }
 
 func (l *reloadLog) Write(b []byte) (int, error) {
+	if bytes.Contains(b, []byte("unverified target identity")) {
+		l.offline.Store(true)
+	}
 	if bytes.Contains(b, []byte("sensitive-ref")) {
 		l.leaked.Store(true)
 	}

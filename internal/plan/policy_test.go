@@ -28,7 +28,7 @@ func TestIndependentBindingAuthorization(t *testing.T) {
 		{"unauthorized policy default", func(f *Platform) { f.Bindings[0].AllowedPolicies = nil }, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := Platform{Bindings: []Binding{binding}, Policies: map[string]Policy{"publish": {Mode: "manual"}}, BackendSources: map[string]BackendSource{"local": {Source: "file"}}}
+			f := Platform{Bindings: []Binding{binding}, Policies: map[string]Policy{"publish": {Mode: "manual", Retired: true}}, BackendSources: map[string]BackendSource{"local": {Source: "file"}}}
 			tc.edit(&f)
 			if err := f.Validate(nil); (err == nil) != tc.valid {
 				t.Fatalf("validation = %v", err)

@@ -1,0 +1,209 @@
+package controller
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"slices"
+
+	"github.com/c1emon/portolan/internal/plan"
+	p "github.com/c1emon/portolan/internal/publication"
+	pub "github.com/c1emon/portolan/internal/publisher"
+)
+
+// The digest detects changes, the nonce prevents A -> B -> A replay.
+// A withdrawn grant lives only as long as its cleanup references.
+type Grant struct {
+	Digest, Version string
+	Active          bool
+	Entry           string
+}
+
+func grantKey(source string, ref p.Ref) string {
+	b, _ := json.Marshal(plan.Association{Source: source, Ref: ref})
+	return string(b)
+}
+func grantVersion(old Grant, facts ...any) Grant {
+	raw, _ := json.Marshal(facts)
+	digest := fmt.Sprintf("%x", sha256.Sum256(raw))
+	if digest != old.Digest || old.Version == "" {
+		old.Digest = digest
+		old.Version = rand.Text()
+	}
+	return old
+}
+
+func evolve(next State, f plan.Platform) State {
+	// Include other claimants at the same entrance and shared target.
+	// Removing a temporary conflict must not revive an older approval.
+	participants := map[string][]string{}
+	for src, state := range next.Sources {
+		for _, d := range state.Active {
+			cl := plan.Claim{Source: src, Declaration: d}
+			b, err := f.BindingFor(cl)
+			if err != nil {
+				continue
+			}
+			cl.EntranceID = b.Entrance
+			entry := plan.Logical(cl)
+			if next.PreviousOwners[entry] != "" && next.Owners[entry] != src {
+				continue
+			}
+			name, err := f.Select(cl)
+			if err != nil || f.Policies[name].Retired {
+				continue
+			}
+			key := grantKey(src, d.Ref)
+			participants[entry] = append(participants[entry], key)
+			for target := range f.Policies[name].Targets {
+				group := "target/" + plan.Group(target, d.Host)
+				participants[group] = append(participants[group], key)
+			}
+		}
+	}
+	for _, keys := range participants {
+		slices.Sort(keys)
+	}
+	prior := next.Grants
+	grants := map[string]Grant{}
+	updates := map[string]plan.Reference{}
+	rejected := map[string]map[string]bool{}
+	manual := map[string]string{}
+	view := Engine{state: next, platform: f}
+	for src, state := range next.Sources {
+		for _, d := range state.Active {
+			key := grantKey(src, d.Ref)
+			cl, resolveErr := view.resolvedClaim(src, d)
+			name, err := f.Select(cl)
+			pol := f.Policies[name]
+			targets := map[string]plan.Target{}
+			for id := range pol.Targets {
+				targets[id] = f.Targets[id]
+			}
+			ref := f.Reference(cl, name)
+			pending := waiting(state.Snapshot, d) || resolveErr != nil || err != nil
+			entry := plan.Logical(cl)
+			shared := map[string][]string{}
+			for id := range targets {
+				shared[id] = participants["target/"+plan.Group(id, d.Host)]
+			}
+			g := grantVersion(prior[key], "active", ref, pol, targets, cl.Addresses, cl.Port, pending, next.PreviousOwners[entry], participants[entry], shared)
+			g.Entry = entry
+			intents, invalid := f.ResolveTargets(cl, name, func(id string, _ error) {
+				if rejected[key] == nil {
+					rejected[key] = map[string]bool{}
+				}
+				rejected[key][id] = true
+			})
+			if (!pending || pol.Retired) && invalid == nil && (pol.Retired || len(intents) > 0) {
+				updates[key] = ref
+			}
+			if err == nil && pol.Mode == "manual" {
+				manual[key] = name
+			}
+			g.Active = !pol.Retired && err == nil
+			grants[key] = g
+		}
+	}
+	next.Inventory = maps.Clone(next.Inventory)
+	view.state.Grants = grants
+	current := plan.CurrentReferences(view.planningInput())
+	refresh := func(item plan.Item) plan.Item {
+		item.Refs = slices.Clone(item.Refs)
+		for n, r := range item.Refs {
+			key := grantKey(r.Source, p.Ref{Object: r.Object, Parent: r.Parent, Host: item.Host})
+			g, ok := grants[key]
+			if !ok {
+				// Sibling targets can retain different cleanup policies and
+				// finish independently. Bind each approval to its own group.
+				group := "target/" + plan.Group(item.Target, item.Host)
+				id, _ := json.Marshal([]string{key, group, r.Policy})
+				cleanup := string(id)
+				g, ok = grants[cleanup]
+				if !ok {
+					entry := r.Entrance(item.Host)
+					g = grantVersion(prior[cleanup], "withdrawn", f.Policies[r.Policy], next.PreviousOwners[entry], participants[entry], participants[group])
+					grants[cleanup] = g
+				}
+			}
+			// Rejected targets retain their own last valid identity. Only
+			// tightening to manual is allowed without a valid replacement.
+			if ref, ok := updates[key]; ok && !rejected[key][item.Target] && ref.Entrance(item.Host) == r.Entrance(item.Host) {
+				item.Refs[n] = ref
+			} else if name := manual[key]; name != "" {
+				item.Refs[n].Policy = name
+			}
+			item.Refs[n].Version = g.Version
+		}
+		return item
+	}
+	for k, item := range next.Inventory {
+		if refs := current[k]; len(refs) > 0 {
+			item.Refs = refs
+		}
+		next.Inventory[k] = refresh(item)
+	}
+	next.Migrations = maps.Clone(next.Migrations)
+	for k, items := range next.Migrations {
+		updated := slices.Clone(items)
+		for n, item := range items {
+			updated[n] = refresh(item)
+		}
+		next.Migrations[k] = updated
+	}
+	next.Grants = grants
+	return next
+}
+func (c *Engine) commit(next State, f plan.Platform) error {
+	if c.storageErr != nil {
+		return c.storageErr
+	}
+	next = evolve(next, f)
+	next.Owners = maps.Clone(next.Owners)
+	next.Provisional = maps.Clone(next.Provisional)
+	next.reconcileOwners()
+	c.storageErr = c.db.Save("controller", next)
+	if c.storageErr == nil {
+		c.state = next
+		c.revision++
+	}
+	return c.storageErr
+}
+
+// Called in the same transaction as intent, receipt or reference release.
+// Explicit transfers are durable even without any remaining inventory.
+func (s *State) reconcileOwners() {
+	held := map[string]bool{}
+	for _, item := range s.Inventory {
+		if item.Confirmed == nil && item.RemoteID == "" && item.PendingWrite == nil && (item.Last.Status == pub.Rejected || item.Last.Status == pub.Conflict) {
+			continue
+		}
+		for _, ref := range item.Refs {
+			entry := ref.Entrance(item.Host)
+			held[entry] = true
+			if s.PreviousOwners[entry] != "" {
+				continue
+			}
+			if s.Owners[entry] == "" {
+				s.Owners[entry] = ref.Source
+				s.Provisional[entry] = true
+			}
+			if item.Confirmed != nil || item.Last.Status == pub.Verified {
+				delete(s.Provisional, entry)
+			}
+		}
+	}
+	for _, g := range s.Grants {
+		if g.Active && s.Owners[g.Entry] != "" && !s.Provisional[g.Entry] {
+			held[g.Entry] = true
+		}
+	}
+	for entry := range s.Owners {
+		if !held[entry] && s.PreviousOwners[entry] == "" {
+			delete(s.Owners, entry)
+			delete(s.Provisional, entry)
+		}
+	}
+}

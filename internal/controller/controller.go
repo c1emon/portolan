@@ -2,10 +2,11 @@ package controller
 
 import (
 	"context"
-	"crypto/rand"
+
 	"crypto/sha256"
 	"fmt"
-	"log"
+
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -19,12 +20,17 @@ import (
 )
 
 type Source struct {
-	Snapshot p.Snapshot
-	Active   []p.Declaration
-	Backends map[string]p.Backend
-	Issues   []string
+	AwaitingReplay bool
+	Snapshot       p.Snapshot
+	Active         []p.Declaration
+	Backends       map[string]p.Backend
+	Issues         []string
 }
 type State struct {
+	Format           int
+	Grants           map[string]Grant
+	Provisional      map[string]bool
+	Resolutions      map[string]string
 	Sources          map[string]Source
 	Inventory        map[string]plan.Item
 	Owners, Scopes   map[string]string
@@ -34,12 +40,15 @@ type State struct {
 	Migrations       map[string][]plan.Item
 }
 type Engine struct {
-	mu         sync.Mutex
-	db         store.DB
-	state      State
-	platform   plan.Platform
-	adapters   map[string]pub.Adapter
-	storageErr error
+	mu             sync.Mutex
+	tokens         map[string]string
+	revision       uint64
+	configRevision uint64
+	db             store.DB
+	state          State
+	platform       plan.Platform
+	adapters       map[string]pub.Adapter
+	storageErr     error
 }
 
 func Open(db store.DB) (*Engine, error) {
@@ -50,6 +59,35 @@ func Open(db store.DB) (*Engine, error) {
 	if err := c.state.checkRetiredTargets(); err != nil {
 		return nil, err
 	}
+	if c.state.Format != p.IndependentFormat && (len(c.state.Sources)+len(c.state.Inventory)+len(c.state.Owners)+len(c.state.Migrations) > 0 || c.state.Format != 0) {
+		return nil, fmt.Errorf("incompatible controller database: missing publication authorization")
+	}
+	for _, src := range c.state.Sources {
+		s := src.Snapshot
+		if s.Ready == nil || s.Waiting == nil || s.Backends == nil || s.Validate() != nil {
+			return nil, fmt.Errorf("incompatible stored snapshot")
+		}
+	}
+	if len(c.state.Inventory) > 0 && len(c.state.Grants) == 0 {
+		return nil, fmt.Errorf("incompatible inventory: missing authorization")
+	}
+	for _, item := range c.state.Inventory {
+		if len(item.Refs) == 0 {
+			return nil, fmt.Errorf("incompatible inventory: missing references")
+		}
+		for _, r := range item.Refs {
+			if r.Version == "" {
+				return nil, fmt.Errorf("incompatible inventory: unversioned reference")
+			}
+		}
+	}
+	if c.state.Provisional == nil {
+		c.state.Provisional = map[string]bool{}
+	}
+	if c.state.Resolutions == nil {
+		c.state.Resolutions = map[string]string{}
+	}
+	c.state.Format = p.IndependentFormat
 	return c, nil
 }
 
@@ -86,15 +124,23 @@ func (s State) checkRetiredTargets() error {
 }
 func (c *Engine) save() error {
 	if c.storageErr == nil {
+		c.state.reconcileOwners()
+		c.revision++
 		c.storageErr = c.db.Save("controller", c.state)
 	}
 	return c.storageErr
 }
 func (c *Engine) Accept(identity string, s p.Snapshot) error {
+	return c.accept(context.Background(), identity, s)
+}
+func (c *Engine) accept(ctx context.Context, identity string, s p.Snapshot) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.storageErr != nil {
 		return c.storageErr
+	}
+	if !c.allowed(ctx) {
+		return errRevoked
 	}
 	if identity != s.Source {
 		return fmt.Errorf("source binding mismatch")
@@ -102,43 +148,66 @@ func (c *Engine) Accept(identity string, s p.Snapshot) error {
 	if e := s.Validate(); e != nil {
 		return e
 	}
-	// Backends is omitted in persisted JSON when empty. Give explicit empty
-	// lists the same replay identity on both sides of a restart.
-	if len(s.Backends) == 0 {
-		s.Backends = nil
+	if s.Ready == nil || s.Backends == nil || s.Waiting == nil {
+		return fmt.Errorf("incomplete snapshot arrays")
+	}
+	s.Ready = slices.Clone(s.Ready)
+	s.Waiting = slices.Clone(s.Waiting)
+	s.Backends = slices.Clone(s.Backends)
+	for n, b := range s.Backends {
+		s.Backends[n].Addresses = slices.Clone(b.Addresses)
 	}
 	old := c.state.Sources[identity]
 	if s.Version <= old.Snapshot.Version {
-		if reflect.DeepEqual(s, old.Snapshot) {
+		if !reflect.DeepEqual(s, old.Snapshot) {
+			return fmt.Errorf("stale or conflicting snapshot")
+		}
+		if !old.AwaitingReplay {
 			return nil
 		}
-		return fmt.Errorf("stale or conflicting snapshot")
 	}
-	if old.Snapshot.Format == p.IndependentFormat && s.Format != p.IndependentFormat {
-		return fmt.Errorf("snapshot format downgrade")
-	}
-	c.state.Sources[identity] = accepted(c.platform, old, s)
-	if e := c.save(); e != nil {
-		c.state.Sources[identity] = old
-		return e
-	}
-	return nil
+
+	next := c.state
+	next.Sources = maps.Clone(next.Sources)
+	next.Sources[identity] = accepted(c.platform, old, s)
+	return c.commit(next, c.platform)
 }
 func waiting(s p.Snapshot, d p.Declaration) bool {
 	return slices.ContainsFunc(s.Waiting, func(w p.Pending) bool {
 		return w.Parent == d.Parent && w.Object == d.Object && (w.Host == "" || w.Host == d.Host)
 	})
 }
+
+// Never hold the commit lock during remote observation. Retry with a
+// coherent generation when a configuration or a snapshot overtakes us.
 func (c *Engine) calculate(ctx context.Context) plan.Report {
+	for {
+		rev := c.revision
+		view := Engine{state: c.state, platform: c.platform, adapters: c.adapters, storageErr: c.storageErr}
+		view.state.Inventory = maps.Clone(c.state.Inventory)
+		view.state.Owners = maps.Clone(c.state.Owners)
+		view.state.Sources = maps.Clone(c.state.Sources)
+		c.mu.Unlock()
+		r := view.observe(ctx)
+		c.mu.Lock()
+		if rev == c.revision || ctx.Err() != nil {
+			return r
+		}
+	}
+}
+func (c *Engine) observe(ctx context.Context) plan.Report {
 	if c.storageErr != nil {
 		return plan.Report{Issues: []string{"persistent state unavailable"}}
 	}
-	in := plan.Input{Platform: c.platform, Scopes: c.state.Scopes, Inventory: c.state.Inventory, Owners: c.state.Owners, Views: map[string]pub.View{}, Errors: map[string]string{}, Waiting: map[plan.Association]bool{}, PendingBackends: map[plan.Association]string{}}
-	names := map[string][2]string{}
-	add := func(t, h string) { names[plan.Group(t, h)] = [2]string{t, h} }
+	in := c.planningInput()
+	return c.observeTargets(ctx, in)
+}
+func (c *Engine) planningInput() plan.Input {
+	in := plan.Input{Platform: c.platform, Scopes: c.state.Scopes, Inventory: c.state.Inventory, Owners: c.state.Owners, Transfers: c.state.PreviousOwners, Views: map[string]pub.View{}, Errors: map[string]string{}, Waiting: map[plan.Association]bool{}, PendingBackends: map[plan.Association]string{}}
 	for src, v := range c.state.Sources {
 		for _, d := range v.Active {
 			cl, err := c.resolvedClaim(src, d)
+			cl.Version = c.state.Grants[grantKey(src, d.Ref)].Version
 			if err != nil {
 				in.PendingBackends[plan.Association{Source: src, Ref: d.Ref}] = err.Error()
 			}
@@ -146,11 +215,17 @@ func (c *Engine) calculate(ctx context.Context) plan.Report {
 			if waiting(v.Snapshot, d) {
 				in.Waiting[plan.Association{Source: src, Ref: d.Ref}] = true
 			}
-			n, e := c.platform.Select(cl)
-			if e == nil {
-				for t := range c.platform.Policies[n].Targets {
-					add(t, d.Host)
-				}
+		}
+	}
+	return in
+}
+func (c *Engine) observeTargets(ctx context.Context, in plan.Input) plan.Report {
+	names := map[string][2]string{}
+	add := func(t, h string) { names[plan.Group(t, h)] = [2]string{t, h} }
+	for _, cl := range in.Claims {
+		if n, e := c.platform.Select(cl); e == nil {
+			for t := range c.platform.Policies[n].Targets {
+				add(t, cl.Host)
 			}
 		}
 	}
@@ -196,6 +271,15 @@ func (c *Engine) calculate(ctx context.Context) plan.Report {
 			report.Steps[n].Reason = "waiting for verified entrance " + step.DependsOn
 		}
 	}
+	for n, s := range report.Steps {
+		if s.DependsOn != "" && s.Want != nil {
+			for _, d := range report.Steps {
+				if d.Target == s.DependsOn && d.Host == s.Host {
+					report.Steps[n].PolicyDigest += memberConfirmation(d)
+				}
+			}
+		}
+	}
 	bindDNSRemovals(&report)
 	groupConfirmations(&report)
 	return report
@@ -220,7 +304,7 @@ func memberConfirmation(s plan.Step) string {
 	i.Observed = s.Seen
 	i.ObservedAt = time.Time{}
 	i.Last = pub.Result{}
-	if s.Scope != "" {
+	if s.Scope != "" || s.PolicyDigest != "" {
 		return fmt.Sprintf("%x", sha256.Sum256([]byte(s.Scope+"\x00"+s.PolicyDigest+i.Confirmation())))
 	}
 	return i.Confirmation()
@@ -228,7 +312,13 @@ func memberConfirmation(s plan.Step) string {
 func (c *Engine) Transfer(ctx context.Context, entry, from, to string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if !c.allowed(ctx) {
+		return errRevoked
+	}
 	owner := c.state.Owners[entry]
+	if c.state.Provisional[entry] {
+		return fmt.Errorf("ownership pending")
+	}
 	if from == to || from == "" || to == "" || owner != "" && owner != from {
 		return fmt.Errorf("source ownership changed")
 	}
@@ -269,17 +359,24 @@ func (c *Engine) Transfer(ctx context.Context, entry, from, to string) error {
 		}
 		return item
 	}
-	for key, item := range c.state.Inventory {
-		c.state.Inventory[key] = replaceRefs(item)
+	next := c.state
+	next.Inventory = maps.Clone(next.Inventory)
+	next.Migrations = maps.Clone(next.Migrations)
+	next.Owners = maps.Clone(next.Owners)
+	next.PreviousOwners = maps.Clone(next.PreviousOwners)
+	for key, item := range next.Inventory {
+		next.Inventory[key] = replaceRefs(item)
 	}
-	for _, items := range c.state.Migrations {
+	for key, orig := range next.Migrations {
+		items := slices.Clone(orig)
+		next.Migrations[key] = items
 		for i, item := range items {
 			items[i] = replaceRefs(item)
 		}
 	}
-	c.state.PreviousOwners[entry] = from
-	c.state.Owners[entry] = to
-	return c.save()
+	next.PreviousOwners[entry] = from
+	next.Owners[entry] = to
+	return c.commit(next, c.platform)
 }
 
 func (c *Engine) transferReferences(entry, source string, requireReady bool) ([]plan.Reference, error) {
@@ -312,7 +409,7 @@ func (c *Engine) transferReferences(entry, source string, requireReady bool) ([]
 		if len(intents) == 0 {
 			return nil, fmt.Errorf("transfer policy has no active targets")
 		}
-		refs = append(refs, claim.Reference(policy))
+		refs = append(refs, c.platform.Reference(claim, policy))
 	}
 	if len(refs) == 0 {
 		return nil, fmt.Errorf("no authorized declaration for source %s", source)
@@ -320,17 +417,24 @@ func (c *Engine) transferReferences(entry, source string, requireReady bool) ([]
 	return refs, nil
 }
 func (c *Engine) Adopt(ctx context.Context, token string) error {
+	return c.adopt(ctx, token, new(plan.Receipt))
+}
+func (c *Engine) adopt(ctx context.Context, token string, selected *plan.Receipt) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	r := c.calculate(ctx)
+	if !c.allowed(ctx) {
+		return errRevoked
+	}
 	for _, s := range r.Steps {
 		if s.Action != "adopt" || s.MemberID == "" || s.Want == nil || Confirmation(s) != token {
 			continue
 		}
+		*selected = *receipt(s, pub.Result{Status: pub.Verified})
+		if !dependencies(s, r) {
+			return fmt.Errorf("adoption dependency unverified")
+		}
 		if c.platform.Targets[s.Target].Type == "rfc2136" {
-			if !dependencies(s, r) {
-				return fmt.Errorf("adoption dependency unverified")
-			}
 			if err := c.settle(r); err != nil {
 				return err
 			}
@@ -339,16 +443,19 @@ func (c *Engine) Adopt(ctx context.Context, token string) error {
 				return err
 			}
 			if result.Status != pub.Verified {
-				return fmt.Errorf("DNS adoption %s: %s", result.Status, result.Reason)
+				return executionError{receipt(s, result)}
 			}
 			return nil
 		}
 		i := s.Item
 		i.RemoteID = s.MemberID
 		i.Proof = ""
+		i.Action = "adopt"
 		for _, m := range s.Seen.Members {
 			if m.ID == s.MemberID {
 				i.Proof = m.Proof
+				i.Confirmed = &m.Value
+				i.Last = pub.Result{Status: pub.Verified, ID: m.ID}
 				break
 			}
 		}
@@ -371,7 +478,7 @@ func dependencies(s plan.Step, r plan.Report) bool {
 
 func executable(action string) bool {
 	switch action {
-	case "create", "update", "delete", "forget", "verify":
+	case "create", "update", "delete", "forget":
 		return true
 	default:
 		return false
@@ -385,7 +492,7 @@ func (c *Engine) Run(ctx context.Context, confirmation string) (plan.Report, err
 }
 func (c *Engine) run(ctx context.Context, confirmation string, refresh func()) (plan.Report, error) {
 	attempted := map[string]bool{}
-	authorized := confirmation == ""
+
 	for {
 		if e := ctx.Err(); e != nil {
 			return plan.Report{}, e
@@ -400,6 +507,14 @@ func (c *Engine) run(ctx context.Context, confirmation string, refresh func()) (
 			return plan.Report{}, e
 		}
 		r := c.calculate(ctx)
+		if ctx.Err() != nil {
+			c.mu.Unlock()
+			return r, ctx.Err()
+		}
+		if !c.allowed(ctx) {
+			c.mu.Unlock()
+			return r, errRevoked
+		}
 		if err := c.settle(r); err != nil {
 			c.mu.Unlock()
 			return r, err
@@ -423,6 +538,7 @@ func (c *Engine) run(ctx context.Context, confirmation string, refresh func()) (
 			if s.Action == "none" {
 				i := s.Item
 				i.RemoteID = s.MemberID
+				i.Confirmed = i.Want
 				i.Last = pub.Result{Status: pub.Verified, ID: s.MemberID}
 				i.Action = ""
 				i.Observed = s.Seen
@@ -453,9 +569,7 @@ func (c *Engine) run(ctx context.Context, confirmation string, refresh func()) (
 			prior := c.state.Inventory[k]
 			finishDelete := s.Action == "forget" && prior.Want == nil && (prior.Action == "delete" || prior.Action == "verify")
 			if confirmation != "" {
-				if Confirmation(s) == confirmation {
-					authorized = true
-				} else if !finishDelete {
+				if Confirmation(s) != confirmation && !finishDelete {
 					continue
 				}
 			} else if s.Mode != "auto" && !finishDelete {
@@ -463,62 +577,22 @@ func (c *Engine) run(ctx context.Context, confirmation string, refresh func()) (
 			}
 			attempted[attemptKey] = true
 			progress = true
-			i := s.Item
-			if s.Action == "forget" {
-				delete(c.state.Inventory, k)
-			} else {
-				if s.Action == "create" && (i.Proof == "" || i.RemoteID != "") && c.platform.Targets[s.Target].Type != "rfc2136" {
-					i.Proof = rand.Text()
-					i.RemoteID = ""
-				}
-				if s.Action == "delete" {
-					var next []plan.Item
-					for _, candidate := range r.Steps {
-						if candidate.Host == i.Host && candidate.Target == i.Target && candidate.Want != nil && candidate.Type != i.Type {
-							next = append(next, candidate.Item)
-						}
-					}
-					if len(next) > 0 {
-						c.state.Migrations[plan.Group(i.Target, i.Host)] = next
-					}
-				}
-				if c.platform.Targets[s.Target].Type == "rfc2136" {
-					result, err := c.mutateDNS(ctx, s, r)
-					if err != nil {
-						c.mu.Unlock()
-						return r, err
-					}
-					if confirmation != "" && result.Status != pub.Verified {
-						updated := c.calculate(ctx)
-						c.mu.Unlock()
-						return updated, fmt.Errorf("%s DNS %s: %s", k, result.Status, result.Reason)
-					}
-					if result.Status != pub.Verified {
-						// Background reconciliation has no caller to inspect this
-						// receipt, and a later successful read can replace Last.
-						log.Printf("RFC 2136 %s %s: %s: %s", k, s.Action, result.Status, result.Reason)
-					}
-					break
-				}
-				i.Action = s.Action
-				i.Observed = s.Seen
-				i.ObservedAt = time.Now().UTC()
-				i.Last = pub.Result{Status: pub.Unknown}
-				c.state.Inventory[k] = i
-				if e := c.save(); e != nil {
-					c.mu.Unlock()
-					return r, e
-				}
-				result := c.adapters[i.Target].Write(ctx, pub.Change{Host: i.Host, ID: s.MemberID, Proof: i.Proof, Before: s.Seen, Want: i.Want})
-				i.Last = result
-				if result.ID != "" {
-					i.RemoteID = result.ID
-				}
-				c.state.Inventory[k] = i
-			}
-			if e := c.save(); e != nil {
+			result, err := c.execute(ctx, s, r)
+			if err != nil {
 				c.mu.Unlock()
-				return r, e
+				return r, err
+			}
+			if confirmation != "" && Confirmation(s) == confirmation {
+				updated := c.calculate(ctx)
+				updated.Receipt = receipt(s, result)
+				c.mu.Unlock()
+				if result.Status != pub.Verified {
+					return updated, executionError{updated.Receipt}
+				}
+				return updated, nil
+			}
+			if result.Status != pub.Verified {
+				reportFailure(s, result)
 			}
 			break
 		}
@@ -542,10 +616,44 @@ func (c *Engine) run(ctx context.Context, confirmation string, refresh func()) (
 		}
 		c.mu.Unlock()
 		if !progress {
-			if !authorized {
+			if confirmation != "" {
 				return r, fmt.Errorf("confirmation expired or blocked")
 			}
 			return r, nil
 		}
 	}
+}
+
+// ResolveUnowned acknowledges a terminal first attempt. It never adopts,
+// changes or deletes the observed object.
+func (c *Engine) ResolveUnowned(ctx context.Context, token string) error {
+	return c.resolveUnowned(ctx, token, new(plan.Receipt))
+}
+func (c *Engine) resolveUnowned(ctx context.Context, token string, selected *plan.Receipt) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	r := c.calculate(ctx)
+	if !c.allowed(ctx) {
+		return errRevoked
+	}
+	for _, s := range r.Steps {
+		if s.Action != "resolve-unowned" || s.Scope == "" || Confirmation(s) != token {
+			continue
+		}
+		item := c.state.Inventory[s.Key()]
+		if !item.UnprovenCreate() || item.Confirmed != nil || item.Attempt != s.Attempt {
+			break
+		}
+		next := c.state
+		next.Inventory = maps.Clone(next.Inventory)
+		delete(next.Inventory, s.Key())
+		next.Owners = maps.Clone(next.Owners)
+		next.Provisional = maps.Clone(next.Provisional)
+		next.Resolutions = maps.Clone(next.Resolutions)
+		next.Resolutions[item.Attempt] = s.Key()
+		*selected = *receipt(s, pub.Result{Status: pub.Verified})
+		next.reconcileOwners()
+		return c.commit(next, c.platform)
+	}
+	return fmt.Errorf("unowned confirmation expired or blocked")
 }

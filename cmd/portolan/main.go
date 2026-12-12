@@ -19,11 +19,13 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/clientcmd"
 	gw "sigs.k8s.io/gateway-api/pkg/client/clientset/versioned"
+	strict "sigs.k8s.io/json"
 
 	"github.com/c1emon/portolan/internal/agent"
 	"github.com/c1emon/portolan/internal/config"
 	"github.com/c1emon/portolan/internal/controller"
 	"github.com/c1emon/portolan/internal/publication"
+	"github.com/c1emon/portolan/internal/publisher"
 	filesource "github.com/c1emon/portolan/internal/source/file"
 	"github.com/c1emon/portolan/internal/source/gatewayapi"
 	"github.com/c1emon/portolan/internal/store"
@@ -39,7 +41,7 @@ func main() {
 }
 func run(ctx context.Context, args []string) error {
 	if len(args) < 1 {
-		return fmt.Errorf("usage: portolan agent|controller CONFIG, plan, apply|adopt CONFIRMATION, transfer ENTRY FROM TO")
+		return fmt.Errorf("usage: portolan agent|controller CONFIG, plan, apply|adopt|resolve-unowned CONFIRMATION, transfer ENTRY FROM TO")
 	}
 	switch args[0] {
 	case "agent", "controller":
@@ -50,7 +52,7 @@ func run(ctx context.Context, args []string) error {
 			return runAgent(ctx, args[1])
 		}
 		return serve(ctx, args[1])
-	case "plan", "apply", "adopt", "transfer":
+	case "plan", "apply", "adopt", "resolve-unowned", "transfer":
 		return client(ctx, args)
 	}
 	return fmt.Errorf("unknown command")
@@ -65,6 +67,9 @@ func runAgent(ctx context.Context, path string) error {
 		return e
 	}
 	defer db.Close()
+	if _, err := (agent.Reporter{DB: db}).State(current.Source); err != nil {
+		return err
+	}
 	ticker := time.NewTicker(3 * time.Second)
 	defer ticker.Stop()
 	return superviseAgent(ctx, current, func() (config.Agent, error) {
@@ -311,17 +316,7 @@ func serve(ctx context.Context, path string) error {
 		if err != nil {
 			return nil, err
 		}
-		var offline []string
-		if startup {
-			offline, err = eng.StartTargets(ctx, c.Platform, ad)
-		} else {
-			err = eng.Configure(ctx, c.Platform, ad)
-		}
-		if err != nil {
-			return nil, err
-		}
-		api.SetTokens(tokens)
-		return offline, nil
+		return api.Configure(ctx, c.Platform, ad, tokens, startup)
 	}
 	offline, e := configure(cfg, true)
 	if e != nil {
@@ -352,7 +347,7 @@ func serve(ctx context.Context, path string) error {
 		} else if !reflect.DeepEqual(cfg, next) {
 			if next.Database != cfg.Database || next.Listen != cfg.Listen || next.Cert != cfg.Cert || next.Key != cfg.Key {
 				log.Print("listener and database changes require restart")
-			} else if remaining, err := configure(next, cfg.SameTargetScopes(next)); err != nil {
+			} else if remaining, err := configure(next, false); err != nil {
 				log.Print(err)
 			} else {
 				offline = remaining
@@ -399,7 +394,7 @@ func client(ctx context.Context, args []string) error {
 			return fmt.Errorf("plan takes no arguments")
 		}
 		method = "GET"
-	case "apply", "adopt":
+	case "apply", "adopt", "resolve-unowned":
 		if len(args) != 2 {
 			return fmt.Errorf("expected step confirmation")
 		}
@@ -421,9 +416,53 @@ func client(ctx context.Context, args []string) error {
 		return e
 	}
 	defer res.Body.Close()
-	_, e = io.Copy(os.Stdout, res.Body)
-	if res.StatusCode/100 != 2 {
-		return fmt.Errorf("controller HTTP %d", res.StatusCode)
+	if args[0] == "transfer" {
+		if res.StatusCode != 204 {
+			return fmt.Errorf("transfer HTTP %d", res.StatusCode)
+		}
+		return nil
 	}
-	return e
+	raw, err := io.ReadAll(io.LimitReader(res.Body, 32<<20+1))
+	if err != nil || len(raw) > 32<<20 {
+		return errors.New("incomplete controller response")
+	}
+	var out controller.Output
+	if issues, err := strict.UnmarshalStrict(raw, &out); err != nil || len(issues) != 0 || out.Confirmations == nil {
+		return fmt.Errorf("invalid controller response (HTTP %d)", res.StatusCode)
+	}
+	if args[0] == "plan" {
+		if res.StatusCode != 200 {
+			return fmt.Errorf("plan HTTP %d", res.StatusCode)
+		}
+		return json.NewEncoder(os.Stdout).Encode(out)
+	}
+	rcp := out.Receipt
+	if rcp == nil || out.Confirmation != q.Confirmation {
+		return fmt.Errorf("missing or mismatched receipt (HTTP %d)", res.StatusCode)
+	}
+	result := rcp.Result
+	if result.Status != publisher.Verified || res.StatusCode != 200 {
+		switch result.Status {
+		case publisher.Rejected, publisher.Unknown, publisher.Written, publisher.Conflict:
+			reason := "operation incomplete"
+			switch result.Reason {
+			case "confirmation expired or blocked", "authorization revoked", "persistent state unavailable", "readback pending", "readback identity unavailable", "expected state or ownership unverified", "confirmation expired during preflight", "target rejected mutation", "ownership verification failed", "remote receipt unavailable":
+				reason = result.Reason
+			}
+			return fmt.Errorf("%s HTTP %d: %s: %s", args[0], res.StatusCode, result.Status, reason)
+		default:
+			return fmt.Errorf("invalid execution result (HTTP %d)", res.StatusCode)
+		}
+	}
+	valid := rcp.Action == args[0] && args[0] != "apply"
+	if args[0] == "apply" {
+		switch rcp.Action {
+		case "create", "delete", "update", "forget":
+			valid = true
+		}
+	}
+	if !valid || rcp.Step == "" {
+		return errors.New("invalid selected step")
+	}
+	return json.NewEncoder(os.Stdout).Encode(out)
 }

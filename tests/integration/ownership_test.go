@@ -50,7 +50,7 @@ func TestTransferRequiresUsableDestination(t *testing.T) {
 		t.Run(reason, func(t *testing.T) {
 			l := setup(t)
 			d := route()
-			entry := plan.Logical(plan.Claim{Source: "sea", Declaration: d})
+			entry := "edge/" + d.Host
 			l.accept(snap(1, d))
 			l.run()
 			other := snap(1, d)
@@ -86,7 +86,7 @@ func TestTransferRequiresUsableDestination(t *testing.T) {
 func TestTransferHoldsOldInventoryAndAllowsExplicitReturn(t *testing.T) {
 	l := setup(t)
 	d := route()
-	entry := plan.Logical(plan.Claim{Source: "sea", Declaration: d})
+	entry := "edge/" + d.Host
 	l.accept(snap(1, d))
 	l.run()
 	l.bind("other", d.Gateway, "sea-edge")
@@ -144,7 +144,7 @@ func TestManualDeleteCompletesAfterVerifiedReadback(t *testing.T) {
 			if step.Action != "delete" {
 				t.Fatal(step)
 			}
-			if _, err := l.engine.Run(l.ctx, controller.Confirmation(step)); err != nil {
+			if _, err := l.engine.Run(l.ctx, controller.Confirmation(step)); (err != nil) != delayed {
 				t.Fatal(err)
 			}
 			if delayed {
@@ -174,6 +174,8 @@ func TestApplyRejectsNonExecutableConfirmations(t *testing.T) {
 			l.accept(snap(1, d))
 			l.run()
 			edge := l.targets["edge"]
+			api := controller.API{Engine: l.engine}
+			setTokens(l, &api, map[string]string{"test-admin": "@admin"})
 			switch action {
 			case "adopt":
 				edge.records[host][0].ID = "replacement"
@@ -191,8 +193,7 @@ func TestApplyRejectsNonExecutableConfirmations(t *testing.T) {
 				t.Fatal(s)
 			}
 			before := edge.writes
-			api := controller.API{Engine: l.engine}
-			api.SetTokens(map[string]string{"test-admin": "@admin"})
+
 			preview := httptest.NewRequest(http.MethodGet, "/plan", nil)
 			preview.Header.Set("Authorization", "Bearer test-admin")
 			planResponse := httptest.NewRecorder()
@@ -232,7 +233,7 @@ func TestTransferredCleanupUsesDestinationMode(t *testing.T) {
 	incoming := snap(1, d)
 	incoming.Source = "other"
 	l.accept(incoming)
-	entry := plan.Logical(plan.Claim{Source: "sea", Declaration: d})
+	entry := "edge/" + d.Host
 	if err := l.engine.Transfer(l.ctx, entry, "sea", "other"); err != nil {
 		t.Fatal(err)
 	}
@@ -286,7 +287,7 @@ func TestFirstTransferRequiresEvidenceForOldOwner(t *testing.T) {
 		t.Run(map[bool]string{false: "unbound claimant", true: "different inventory owner"}[hasInventory], func(t *testing.T) {
 			l := setup(t)
 			d := route()
-			entry := plan.Logical(plan.Claim{Source: "sea", Declaration: d})
+			entry := "edge/" + d.Host
 			l.accept(snap(1, d))
 			if hasInventory {
 				l.run()
@@ -311,7 +312,7 @@ func TestFirstTransferRequiresEvidenceForOldOwner(t *testing.T) {
 func TestTransferredCleanupUnderLegacyInventory(t *testing.T) {
 	l := setup(t)
 	d := route()
-	entry := plan.Logical(plan.Claim{Source: "sea", Declaration: d})
+	entry := "edge/" + d.Host
 	l.accept(snap(1, d))
 	l.run()
 	l.cfg.Platform.Policies["private"] = plan.Policy{Mode: "manual", Targets: map[string]plan.Options{"internal": {}}}
@@ -345,6 +346,7 @@ func TestTransferredCleanupUnderLegacyInventory(t *testing.T) {
 	}
 	// If B had already exited when the old database was first opened, there
 	// would be no remaining evidence for its policy. Never guess A's mode.
+	other.Complete()
 	state.Sources["other"] = controller.Source{Snapshot: other}
 	if err := l.db.Save("controller", state); err != nil {
 		t.Fatal(err)

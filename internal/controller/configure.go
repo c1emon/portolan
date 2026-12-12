@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"reflect"
@@ -15,7 +16,7 @@ import (
 
 // Configure accepts a configuration change only after all targets validate.
 func (c *Engine) Configure(ctx context.Context, f plan.Platform, ad map[string]pub.Adapter) error {
-	_, err := c.configure(ctx, f, ad, false)
+	_, err := c.configure(ctx, f, ad, false, nil)
 	return err
 }
 
@@ -23,10 +24,19 @@ func (c *Engine) Configure(ctx context.Context, f plan.Platform, ad map[string]p
 // check is unavailable. A kind with an unverified target stays parked: without
 // its scope we cannot exclude an alias for another writer of that kind.
 func (c *Engine) StartTargets(ctx context.Context, f plan.Platform, ad map[string]pub.Adapter) ([]string, error) {
-	return c.configure(ctx, f, ad, true)
+	return c.configure(ctx, f, ad, true, nil)
 }
 
-func (c *Engine) configure(ctx context.Context, f plan.Platform, ad map[string]pub.Adapter, starting bool) ([]string, error) {
+func (c *Engine) configure(ctx context.Context, f plan.Platform, ad map[string]pub.Adapter, starting bool, tokens map[string]string) ([]string, error) {
+	// Isolate the entire candidate, including nested policy and grant maps.
+	raw, err := json.Marshal(f)
+	if err != nil {
+		return nil, err
+	}
+	f = plan.Platform{}
+	if err = json.Unmarshal(raw, &f); err != nil {
+		return nil, err
+	}
 	caps := make(map[string][]string, len(ad))
 	for id, a := range ad {
 		if _, ok := f.Targets[id]; !ok {
@@ -110,12 +120,20 @@ func (c *Engine) configure(ctx context.Context, f plan.Platform, ad map[string]p
 	next.Scopes, next.Bindings = maps.Clone(next.Scopes), maps.Clone(next.Bindings)
 	next.Sources = maps.Clone(next.Sources)
 	for id, source := range next.Sources {
-		if source.Snapshot.Format == p.IndependentFormat {
-			updated := accepted(f, source, source.Snapshot)
-			if !reflect.DeepEqual(source, updated) {
-				next.Sources[id] = updated
-				changed = true
+		updated := accepted(f, source, source.Snapshot)
+		// Revalidation cannot turn a previously rejected declaration into an
+		// active claimant without an accepted source update.
+		updated.Active = slices.DeleteFunc(updated.Active, func(d p.Declaration) bool {
+			if slices.ContainsFunc(source.Active, func(a p.Declaration) bool { return a.Ref == d.Ref }) {
+				return false
 			}
+			updated.AwaitingReplay = true
+			updated.Issues = append(updated.Issues, fmt.Sprintf("%s %s %s: awaiting authorized snapshot replay", id, d.Object, d.Host))
+			return true
+		})
+		if !reflect.DeepEqual(source, updated) {
+			next.Sources[id] = updated
+			changed = true
 		}
 	}
 	active := make(map[string]pub.Adapter, len(scopes))
@@ -130,6 +148,11 @@ func (c *Engine) configure(ctx context.Context, f plan.Platform, ad map[string]p
 		next.Scopes[id] = scope
 		next.Bindings[id] = bindings[id]
 	}
+	next = evolve(next, f)
+	next.Owners = maps.Clone(next.Owners)
+	next.Provisional = maps.Clone(next.Provisional)
+	next.reconcileOwners()
+	changed = changed || !reflect.DeepEqual(next.Grants, c.state.Grants) || !reflect.DeepEqual(next.Inventory, c.state.Inventory) || !maps.Equal(next.Owners, c.state.Owners) || !maps.Equal(next.Provisional, c.state.Provisional)
 	if changed {
 		if c.storageErr = c.db.Save("controller", next); c.storageErr != nil {
 			return nil, c.storageErr
@@ -139,6 +162,11 @@ func (c *Engine) configure(ctx context.Context, f plan.Platform, ad map[string]p
 	// Keep accepted entrance identities isolated from candidate binding edits.
 	f.Bindings = slices.Clone(f.Bindings)
 	c.platform, c.adapters = f, active
+	c.configRevision++
+	if tokens != nil {
+		c.tokens = maps.Clone(tokens)
+	}
+	c.revision++
 	slices.Sort(offline)
 	return offline, nil
 }

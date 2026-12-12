@@ -10,7 +10,8 @@
       "internal": {"type":"rfc2136","zone":"example.com","view":"sea","defaults":{"record":{"mode":"address","source":"backend"},"ttl":60}}
     },
     "policies": {"sea-edge":{"mode":"auto","targets":{"edge":{},"public":{"proxied":false,"dependsOn":"edge"},"internal":{}}}},
-    "bindings":[{"source":"sea","gateway":"gateway/public","listener":"app-https","defaultPolicy":"sea-edge","allowedPolicies":["sea-edge"]}]
+    "backendSources":{"sea-gateway":{"source":"sea","gateway":"gateway/public"}},
+    "bindings":[{"source":"sea","gateway":"gateway/public","listener":"app-https","entrance":"edge","defaultBackend":"sea-gateway","allowedBackends":["sea-gateway"],"defaultPolicy":"sea-edge","allowedPolicies":["sea-edge"]}]
   },
   "connections": {
     "edge":{"url":"http://127.0.0.1:2019","server":"edge","identity":"sea-edge-server","listen":":443","insert":0},

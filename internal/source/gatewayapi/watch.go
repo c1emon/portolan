@@ -28,6 +28,9 @@ type Reader struct {
 }
 
 func (r Reader) scope() ([]string, error) {
+	if len(r.GatewayBackends) == 0 {
+		return nil, fmt.Errorf("gatewayBackends required")
+	}
 	seen := make(map[string]bool)
 	for id, gateway := range r.GatewayBackends {
 		if !p.Host(id) || !p.GatewayRef(gateway) {
@@ -63,10 +66,7 @@ func (r Reader) Watch(ctx context.Context, report func(context.Context, p.Snapsh
 		default:
 		}
 	}
-	var watches []cache.SharedIndexInformer
-	if len(scope) > 0 || len(r.GatewayBackends) > 0 {
-		watches = append(watches, inf.NewGatewayInformer(r.Gateway, "", 0, nil))
-	}
+	watches := []cache.SharedIndexInformer{inf.NewGatewayInformer(r.Gateway, "", 0, nil)}
 	if len(scope) > 0 {
 		watches = append(watches, inf.NewGatewayClassInformer(r.Gateway, 0, nil), coreinf.NewNamespaceInformer(r.Core, 0, nil))
 	}
@@ -106,9 +106,6 @@ func (r Reader) Watch(ctx context.Context, report func(context.Context, p.Snapsh
 }
 func (r Reader) read(ctx context.Context, scope []string) (p.Snapshot, error) {
 	c := Cluster{GatewayBackends: r.GatewayBackends, Gateways: map[string]*gw.Gateway{}, Classes: map[string]*gw.GatewayClass{}, Namespaces: map[string]*core.Namespace{}}
-	if len(scope) == 0 && len(r.GatewayBackends) == 0 {
-		return c.Collect(r.Source), nil
-	}
 	var empty p.Snapshot
 	opts := meta.ListOptions{}
 	g := r.Gateway.GatewayV1()

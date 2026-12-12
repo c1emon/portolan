@@ -124,10 +124,25 @@ func route() p.Declaration {
 	return p.Declaration{Ref: p.Ref{Object: "fxep/blog", Parent: "gateway/public:app-https:0", Host: host}, Gateway: "gateway/public", Listener: "app-https", Addresses: []string{"192.0.2.1", "2001:db8::1"}}
 }
 func snap(v uint64, ds ...p.Declaration) p.Snapshot {
-	return p.Snapshot{Source: "sea", Version: v, Synced: true, Ready: ds}
+	s := p.Snapshot{Format: p.IndependentFormat, Source: "sea", Version: v, Synced: true, Ready: slices.Clone(ds)}
+	if len(ds) > 0 {
+		s.Backends = []p.Backend{{Name: "sea-gateway", Object: ds[0].Gateway, Gateway: ds[0].Gateway, Addresses: ds[0].Addresses}}
+	}
+	for i := range s.Ready {
+		s.Ready[i].Addresses = nil
+	}
+	s.Complete()
+	return s
 }
 func (l *lab) accept(s p.Snapshot) {
 	l.t.Helper()
+	if s.Source == "sea" && len(s.Backends) > 0 && s.Backends[0].Name == "sea-gateway" && l.cfg.Platform.BackendSources["vip"].Source == "sea" {
+		s.Backends[0].Name = l.cfg.Platform.Bindings[0].DefaultBackend
+	}
+	if s.Source != "sea" && len(s.Backends) > 0 && s.Backends[0].Name == "sea-gateway" {
+		s.Backends[0].Name = s.Source + "-gateway"
+	}
+	s.Complete()
 	if e := l.engine.Accept(s.Source, s); e != nil {
 		l.t.Fatal(e)
 	}
@@ -157,7 +172,13 @@ func (l *lab) policy(fn func(*plan.Policy)) {
 	l.configure()
 }
 func (l *lab) bind(source, gateway, policy string) {
-	l.cfg.Platform.Bindings = append(l.cfg.Platform.Bindings, plan.Binding{Source: source, Gateway: gateway, Listener: "app-https", DefaultPolicy: policy, AllowedPolicies: []string{policy}})
+	name := source + "-gateway"
+	entrance := "edge"
+	if gateway != "gateway/public" {
+		entrance = source
+	}
+	l.cfg.Platform.BackendSources[name] = plan.BackendSource{Source: source, Gateway: gateway}
+	l.cfg.Platform.Bindings = append(l.cfg.Platform.Bindings, plan.Binding{Entrance: entrance, DefaultBackend: name, AllowedBackends: []string{name}, Source: source, Gateway: gateway, Listener: "app-https", DefaultPolicy: policy, AllowedPolicies: []string{policy}})
 	l.configure()
 }
 func TestSeaLifecycle(t *testing.T) {
@@ -211,7 +232,7 @@ func TestSeaLifecycle(t *testing.T) {
 func TestSnapshotCredentialMismatchAndVersionConflict(t *testing.T) {
 	l := setup(t)
 	api := &controller.API{Engine: l.engine}
-	api.SetTokens(map[string]string{"first-token": "sea", "second-token": "other"})
+	setTokens(l, api, map[string]string{"first-token": "sea", "second-token": "other"})
 	srv := httptest.NewServer(api)
 	defer srv.Close()
 	db, err := store.Open(filepath.Join(t.TempDir(), "agent.db"))
@@ -235,7 +256,7 @@ func TestSnapshotCredentialMismatchAndVersionConflict(t *testing.T) {
 func TestAuthenticatedSnapshotsAndRestart(t *testing.T) {
 	l := setup(t)
 	api := &controller.API{Engine: l.engine, Wake: make(chan struct{}, 1)}
-	api.SetTokens(map[string]string{"source-secret": "sea", "admin-secret": "@admin"})
+	setTokens(l, api, map[string]string{"source-secret": "sea", "admin-secret": "@admin"})
 	srv := httptest.NewServer(api)
 	defer srv.Close()
 	path := filepath.Join(t.TempDir(), "agent.db")
@@ -254,6 +275,7 @@ func TestAuthenticatedSnapshotsAndRestart(t *testing.T) {
 	}
 	l.restart()
 	api.Engine = l.engine
+	setTokens(l, api, map[string]string{"source-secret": "sea", "admin-secret": "@admin"})
 	if e := send(s); e != nil {
 		t.Fatal(e)
 	}
@@ -302,10 +324,11 @@ func TestManualAdoptionAndModes(t *testing.T) {
 	if l.engine.Adopt(l.ctx, token) == nil {
 		t.Fatal("stale confirmation accepted")
 	}
-	if e := l.engine.Adopt(l.ctx, controller.Confirmation(l.step("public", "CNAME"))); e != nil {
+
+	if _, e := l.engine.Run(l.ctx, controller.Confirmation(l.step("edge", "SNI"))); e != nil {
 		t.Fatal(e)
 	}
-	if _, e := l.engine.Run(l.ctx, controller.Confirmation(l.step("edge", "SNI"))); e != nil {
+	if e := l.engine.Adopt(l.ctx, controller.Confirmation(l.step("public", "CNAME"))); e != nil {
 		t.Fatal(e)
 	}
 	if _, e := l.engine.Run(l.ctx, controller.Confirmation(l.step("public", "CNAME"))); e != nil {
@@ -424,18 +447,18 @@ func TestTransfer(t *testing.T) {
 	l.run()
 	s := snap(1, d)
 	s.Source = "other"
-	s.Ready[0].Addresses = []string{"192.0.2.8"}
+	s.Backends[0].Addresses = []string{"192.0.2.8"}
 	l.accept(s)
 	if l.step("edge", "SNI").Action != "conflict" {
 		t.Fatal("competition ignored")
 	}
-	entry := plan.Logical(plan.Claim{Source: "sea", Declaration: d})
+	entry := "edge/" + d.Host
 	if e := l.engine.Transfer(l.ctx, entry, "sea", "other"); e != nil {
 		t.Fatal(e)
 	}
 	l.accept(snap(2, d))
 	s.Version++
-	s.Ready[0].Addresses = []string{"192.0.2.9"}
+	s.Backends[0].Addresses = []string{"192.0.2.9"}
 	l.accept(s)
 	l.restart()
 	l.run()
@@ -604,7 +627,7 @@ func TestAdoptSingleCloudflareMember(t *testing.T) {
 		t.Fatal(e)
 	}
 	l.run()
-	if cf.records[host][0].Value != value || cf.records[host][1].Data != "192.0.2.30" {
+	if cf.records[host][0].Value != value || cf.records[host][1].ID != "two" || cf.records[host][1].Data != "192.0.2.30" {
 		t.Fatal("adoption changed another member")
 	}
 }

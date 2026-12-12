@@ -15,18 +15,18 @@ type Ref struct{ Object, Parent, Host string }
 type Declaration struct {
 	Ref
 	Gateway, Listener, Policy string
-	Addresses                 []string
-	Backend                   string `json:",omitempty"`
-	Port                      int    `json:",omitempty"` // Resolved by the controller, never accepted from an agent.
-	Path                      string `json:",omitempty"` // File path recorded in the source envelope.
-	EntranceID                string `json:",omitempty"` // Derived from the authorized binding.
+	Addresses                 []string `json:",omitempty"`
+	Backend                   string   `json:",omitempty"`
+	Port                      int      `json:",omitempty"` // Resolved by the controller, never accepted from an agent.
+	Path                      string   `json:",omitempty"` // File path recorded in the source envelope.
+	EntranceID                string   `json:",omitempty"` // Derived from the authorized binding.
 }
 type Pending struct {
 	Ref
 	Reason string
 }
 
-const IndependentFormat = 2
+const IndependentFormat = 3
 
 type Backend struct {
 	Name, Object    string
@@ -65,9 +65,9 @@ func validateAddresses(addresses []string) error {
 }
 
 type Snapshot struct {
-	Format   int       `json:",omitempty"`
-	Backends []Backend `json:",omitempty"`
-	Path     string    `json:",omitempty"`
+	Format   int `json:",omitempty"`
+	Backends []Backend
+	Path     string `json:",omitempty"`
 	Source   string
 	Version  uint64
 	Synced   bool
@@ -98,12 +98,10 @@ func (s Snapshot) Validate() error {
 	if s.Source == "" || s.Version == 0 || !s.Synced {
 		return errors.New("incomplete snapshot")
 	}
-	if s.Format != 0 && s.Format != IndependentFormat {
+	if s.Format != IndependentFormat {
 		return fmt.Errorf("unsupported snapshot format %d", s.Format)
 	}
-	if s.Format == 0 && (s.Backends != nil || s.Path != "") {
-		return errors.New("legacy snapshot contains independent backend data")
-	}
+
 	ids := map[string]bool{}
 	for _, b := range s.Backends {
 		if ids[b.Name] {
@@ -117,14 +115,7 @@ func (s Snapshot) Validate() error {
 			return fmt.Errorf("invalid declaration at index %d", i)
 		}
 		seen[d.Ref] = true
-		if s.Format == 0 {
-			if d.Parent == "" || d.Listener == "" || d.Gateway == "" || len(d.Addresses) == 0 || d.Backend != "" {
-				return fmt.Errorf("invalid legacy declaration at index %d", i)
-			}
-			if err := validateAddresses(d.Addresses); err != nil {
-				return err
-			}
-		} else if len(d.Addresses) > 0 || (d.Gateway == "") != (d.Listener == "") || (d.Gateway != "" && d.Parent == "") {
+		if d.Addresses != nil || (d.Gateway == "") != (d.Listener == "") || (d.Gateway != "" && d.Parent == "") {
 			return fmt.Errorf("invalid independent declaration at index %d", i)
 		}
 	}

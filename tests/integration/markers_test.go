@@ -355,7 +355,7 @@ func TestMarkerDependencyAndTransfer(t *testing.T) {
 	other := snap(1, d, shared)
 	other.Source = "other"
 	l.accept(other)
-	if err := l.engine.Transfer(l.ctx, plan.Logical(plan.Claim{Source: "sea", Declaration: d}), "sea", "other"); err != nil {
+	if err := l.engine.Transfer(l.ctx, "edge/"+d.Host, "sea", "other"); err != nil {
 		t.Fatal(err)
 	}
 	l.run()
@@ -383,7 +383,7 @@ func TestMarkerConfirmationOutput(t *testing.T) {
 	l.run()
 	ttlPolicy(l, "manual", 120)
 	api := controller.API{Engine: l.engine}
-	api.SetTokens(map[string]string{"fixture": "@admin"})
+	setTokens(l, &api, map[string]string{"fixture": "@admin"})
 	req := httptest.NewRequest("GET", "/plan", nil)
 	req.Header.Set("Authorization", "Bearer fixture")
 	w := httptest.NewRecorder()
@@ -448,8 +448,8 @@ func TestMarkerFailureLeavesIndependentTargetsRunning(t *testing.T) {
 	}
 	a.drop = false
 	l.run()
-	if s := l.step("internal", "A"); s.Action != "none" || a.writes != 2 {
-		t.Fatal("retry after authoritative preimage", s)
+	if s := l.step("internal", "A"); s.Action != "wait" || a.writes != 1 {
+		t.Fatal("empty read cannot prove the first request ended", s)
 	}
 }
 
