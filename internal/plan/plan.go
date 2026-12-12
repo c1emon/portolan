@@ -24,6 +24,9 @@ type Item struct {
 	Action          string
 	Observed        pub.View
 	ObservedAt      time.Time
+	Confirmed       *pub.Value `json:",omitempty"`
+	PendingWrite    *Mutation  `json:",omitempty"`
+	Absent          bool       `json:",omitempty"`
 }
 
 func Group(target, host string) string { return target + "/" + host }
@@ -39,16 +42,19 @@ type Step struct {
 	Item
 	Action, Reason, MemberID string
 	Seen                     pub.View
+	Scope                    string `json:",omitempty"`
 }
 type Report struct {
-	Steps  []Step
-	Issues []string
+	Recovered map[string]Item `json:"-"`
+	Steps     []Step
+	Issues    []string
 }
 type Association struct {
 	Source string
 	p.Ref
 }
 type Input struct {
+	Scopes          map[string]string
 	Platform        Platform
 	Claims          []Claim
 	Inventory       map[string]Item
@@ -90,6 +96,7 @@ func disagreement(a, b Intent) string {
 }
 func Build(in Input) Report {
 	var report Report
+	recoverMarkers(&in, &report)
 	expected := map[string]Item{}
 	held := map[string]string{}
 	waitingGroups := map[string]string{}
@@ -189,9 +196,17 @@ func Build(in Input) Report {
 	}
 	for k, v := range groups {
 		slices.SortFunc(v.Refs, func(a, b Reference) int { return strings.Compare(fmt.Sprint(a), fmt.Sprint(b)) })
+		var slots []int
+		if in.Platform.Targets[v.Target].Type == "rfc2136" {
+			slots = markerSlots(in, v)
+		}
 		for pos := range v.Values {
 			i := Item{Intent: v, Slot: pos, Want: &v.Values[pos]}
+			if slots != nil {
+				i.Slot = slots[pos]
+			}
 			old := in.Inventory[i.Key()]
+			i.Confirmed, i.PendingWrite, i.Absent = old.Confirmed, old.PendingWrite, old.Absent
 			i.RemoteID, i.Proof = old.RemoteID, old.Proof
 			i.Last = old.Last
 			i.Observed, i.ObservedAt = old.Observed, old.ObservedAt
@@ -299,6 +314,10 @@ func Build(in Input) Report {
 		g := Group(i.Target, i.Host)
 		view, ok := in.Views[g]
 		s := Step{Item: i, Seen: view}
+		markers := in.Platform.Targets[i.Target].Type == "rfc2136"
+		if markers {
+			s.Scope = in.Scopes[i.Target]
+		}
 		switch {
 		case in.Errors[g] != "":
 			s.Action, s.Reason = "wait", in.Errors[g]
@@ -310,6 +329,8 @@ func Build(in Input) Report {
 			s.Action, s.Reason = "wait", waitingGroups[g]
 		case view.Conflict != "":
 			s.Action, s.Reason = "conflict", view.Conflict
+		case markers:
+			classifyMarker(&s, known, g)
 		default:
 			classify(&s, known, g)
 		}
@@ -325,6 +346,7 @@ func Build(in Input) Report {
 			report.Steps = append(report.Steps, s)
 		}
 	}
+	protectMarkers(&report, in.Platform)
 	slices.Sort(report.Issues)
 	return report
 }

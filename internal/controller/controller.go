@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"fmt"
 	"reflect"
 	"slices"
@@ -92,7 +93,7 @@ func (c *Engine) calculate(ctx context.Context) plan.Report {
 	if c.storageErr != nil {
 		return plan.Report{Issues: []string{"persistent state unavailable"}}
 	}
-	in := plan.Input{Platform: c.platform, Inventory: c.state.Inventory, Owners: c.state.Owners, Views: map[string]pub.View{}, Errors: map[string]string{}, Waiting: map[plan.Association]bool{}, PendingBackends: map[plan.Association]string{}}
+	in := plan.Input{Platform: c.platform, Scopes: c.state.Scopes, Inventory: c.state.Inventory, Owners: c.state.Owners, Views: map[string]pub.View{}, Errors: map[string]string{}, Waiting: map[plan.Association]bool{}, PendingBackends: map[plan.Association]string{}}
 	names := map[string][2]string{}
 	add := func(t, h string) { names[plan.Group(t, h)] = [2]string{t, h} }
 	for src, v := range c.state.Sources {
@@ -125,6 +126,9 @@ func (c *Engine) calculate(ctx context.Context) plan.Report {
 		scope, e := a.Scope(ctx)
 		if e != nil || scope != c.state.Scopes[n[0]] {
 			in.Errors[g] = "target identity unconfirmed"
+			if e != nil && c.platform.Targets[n[0]].Type == "rfc2136" {
+				in.Errors[g] += ": " + e.Error()
+			}
 			continue
 		}
 		v, e := a.Read(ctx, n[1])
@@ -168,6 +172,9 @@ func Confirmation(s plan.Step) string {
 	i.Observed = s.Seen
 	i.ObservedAt = time.Time{}
 	i.Last = pub.Result{}
+	if s.Scope != "" {
+		return fmt.Sprintf("%x", sha256.Sum256([]byte(s.Scope+"\x00"+i.Confirmation())))
+	}
 	return i.Confirmation()
 }
 func (c *Engine) Transfer(ctx context.Context, entry, from, to string) error {
@@ -267,9 +274,26 @@ func (c *Engine) transferReferences(entry, source string, requireReady bool) ([]
 func (c *Engine) Adopt(ctx context.Context, token string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for _, s := range c.calculate(ctx).Steps {
+	r := c.calculate(ctx)
+	for _, s := range r.Steps {
 		if s.Action != "adopt" || s.MemberID == "" || s.Want == nil || Confirmation(s) != token {
 			continue
+		}
+		if c.platform.Targets[s.Target].Type == "rfc2136" {
+			if !dependencies(s, r) {
+				return fmt.Errorf("adoption dependency unverified")
+			}
+			if err := c.settle(r); err != nil {
+				return err
+			}
+			result, err := c.mutateDNS(ctx, s, r)
+			if err != nil {
+				return err
+			}
+			if result.Status != pub.Verified {
+				return fmt.Errorf("DNS adoption %s: %s", result.Status, result.Reason)
+			}
+			return nil
 		}
 		verifier, verifiesReload := c.adapters[s.Target].(pub.AdoptionVerifier)
 		for _, m := range s.Seen.Members {
@@ -358,6 +382,10 @@ func (c *Engine) run(ctx context.Context, confirmation string, refresh func()) (
 			return plan.Report{}, e
 		}
 		r := c.calculate(ctx)
+		if err := c.settle(r); err != nil {
+			c.mu.Unlock()
+			return r, err
+		}
 		progress := false
 		for _, s := range r.Steps {
 			k := s.Key()
@@ -415,7 +443,7 @@ func (c *Engine) run(ctx context.Context, confirmation string, refresh func()) (
 			if s.Action == "forget" {
 				delete(c.state.Inventory, k)
 			} else {
-				if s.Action == "create" && (i.Proof == "" || i.RemoteID != "") {
+				if s.Action == "create" && (i.Proof == "" || i.RemoteID != "") && c.platform.Targets[s.Target].Type != "rfc2136" {
 					i.Proof = rand.Text()
 					i.RemoteID = ""
 				}
@@ -429,6 +457,13 @@ func (c *Engine) run(ctx context.Context, confirmation string, refresh func()) (
 					if len(next) > 0 {
 						c.state.Migrations[plan.Group(i.Target, i.Host)] = next
 					}
+				}
+				if c.platform.Targets[s.Target].Type == "rfc2136" {
+					if _, err := c.mutateDNS(ctx, s, r); err != nil {
+						c.mu.Unlock()
+						return r, err
+					}
+					break
 				}
 				i.Action = s.Action
 				i.Observed = s.Seen
