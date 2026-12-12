@@ -85,7 +85,11 @@ func (a *Adapter) exchange(ctx context.Context, q *dns.Msg) (*dns.Msg, error) {
 			return nil, errors.New("duplicate response TSIG")
 		}
 	}
-	if !r.Response || r.Truncated || r.Opcode != q.Opcode || len(r.Question) != 1 || r.Question[0] != q.Question[0] {
+	// RFC 2136 §3.8 allows an UPDATE reply to omit all original sections.
+	// The response MAC still binds it to the signed request.
+	omitted := q.Opcode == dns.OpcodeUpdate && len(r.Question) == 0 && len(r.Answer) == 0 && len(r.Ns) == 0
+	echoed := len(r.Question) == 1 && r.Question[0] == q.Question[0]
+	if !r.Response || r.Truncated || r.Opcode != q.Opcode || (!omitted && !echoed) {
 		return nil, errors.New("mismatched DNS response")
 	}
 	return r, nil

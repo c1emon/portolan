@@ -37,17 +37,19 @@ func (a *Adapter) checkWildcard(ctx context.Context, parent string) error {
 	return nil
 }
 
-func (a *Adapter) checkPath(ctx context.Context, host string) error {
+func (a *Adapter) checkPath(ctx context.Context, host string) ([]dns.RR, error) {
+	var aliases []dns.RR
 	checked := map[string]bool{a.zone: true} // Scope already checked the apex wildcard.
 	for _, name := range ancestors(host, a.zone) {
 		rr, _, err := a.query(ctx, name, dns.TypeNS)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		for _, record := range rr {
 			if name != host || record.Header().Rrtype != dns.TypeCNAME {
-				return fmt.Errorf("delegation or alias at %s", name)
+				return nil, fmt.Errorf("delegation or alias at %s", name)
 			}
+			aliases = append(aliases, record)
 		}
 		_, parent, _ := strings.Cut(name, ".")
 		if checked[parent] {
@@ -55,10 +57,10 @@ func (a *Adapter) checkPath(ctx context.Context, host string) error {
 		}
 		checked[parent] = true
 		if err := a.checkWildcard(ctx, parent); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return nil
+	return aliases, nil
 }
 
 func validValue(host, zone string, v p.Value) bool {
@@ -105,14 +107,22 @@ func (a *Adapter) Read(ctx context.Context, host string) (p.View, error) {
 	if _, err := a.Scope(ctx); err != nil {
 		return p.View{}, err
 	}
-	if err := a.checkPath(ctx, host); err != nil {
+	aliases, err := a.checkPath(ctx, host)
+	if err != nil {
 		return p.View{}, err
 	}
-	var records []dns.RR
+	records := aliases
 	for _, typ := range []uint16{dns.TypeA, dns.TypeAAAA, dns.TypeCNAME} {
 		rr, _, err := a.query(ctx, host, typ)
 		if err != nil {
 			return p.View{}, err
+		}
+		// An alias at the owner is returned for every type, including NS.
+		// Never let an earlier answer mask a later absence. decode checks
+		// that all observed alias targets and TTLs agree.
+		hasAlias := len(rr) > 0 && rr[0].Header().Rrtype == dns.TypeCNAME
+		if hasAlias != (len(aliases) > 0) {
+			return p.View{}, fmt.Errorf("inconsistent CNAME observations for %s", host)
 		}
 		records = append(records, rr...)
 	}

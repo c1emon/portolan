@@ -104,7 +104,7 @@ func authority(t *testing.T, q, r *dns.Msg, records []dns.RR) {
 }
 
 func TestIdentityAndTransport(t *testing.T) {
-	for _, mode := range []string{"valid", "unsigned", "wrong MAC", "wrong class", "wrong TTL", "opcode", "question", "timeout", "recursive", "identity", "wildcard identity", "missing SOA", "referral", "wrong zone", "rcode"} {
+	for _, mode := range []string{"valid", "unsigned", "wrong MAC", "wrong class", "wrong TTL", "opcode", "question", "missing question", "timeout", "recursive", "identity", "wildcard identity", "missing SOA", "referral", "wrong zone", "rcode"} {
 		t.Run(mode, func(t *testing.T) {
 			a := testServer(t, func(q, r *dns.Msg) {
 				authority(t, q, r, nil)
@@ -123,6 +123,8 @@ func TestIdentityAndTransport(t *testing.T) {
 					r.Opcode = dns.OpcodeNotify
 				case "question":
 					r.Question[0].Qtype = dns.TypeA
+				case "missing question":
+					r.Question = nil
 				case "timeout":
 					r.Response = false
 				case "recursive":

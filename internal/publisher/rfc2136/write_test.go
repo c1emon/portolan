@@ -55,6 +55,11 @@ func (z *zoneState) serve(t *testing.T) *Adapter {
 				r.Rcode = dns.RcodeServerFailure
 				return
 			}
+			if z.mode == "alias disappeared" && z.updates > 0 && q.Question[0].Qtype == dns.TypeCNAME {
+				// A/AAAA returned the alias but the direct lookup sees only
+				// the residual marker at its separate owner.
+				z.records = slices.DeleteFunc(z.records, func(rr dns.RR) bool { return rr.Header().Rrtype == dns.TypeCNAME })
+			}
 			authority(t, q, r, z.records)
 			return
 		}
@@ -71,6 +76,19 @@ func (z *zoneState) serve(t *testing.T) *Adapter {
 			return
 		}
 		switch z.mode {
+		case "omit zone":
+			r.Question = nil
+		case "omit zone refused":
+			r.Question = nil
+			r.Rcode = dns.RcodeRefused
+			return
+		case "omit zone with prerequisites":
+			r.Question = nil
+			r.Answer = q.Answer
+			return
+		case "wrong zone":
+			r.Question[0].Name = "other.example.org."
+			return
 		case "deny TXT":
 			for _, rr := range q.Ns {
 				if rr.Header().Rrtype == dns.TypeTXT {
@@ -221,6 +239,7 @@ func TestConcurrentConflicts(t *testing.T) {
 
 func TestReceipts(t *testing.T) {
 	for mode, status := range map[string]p.Outcome{
+		"omit zone refused": p.Rejected, "omit zone with prerequisites": p.Unknown, "wrong zone": p.Unknown,
 		"ignored": p.Written, "lost": p.Unknown, "unsigned": p.Unknown, "bad MAC": p.Unknown,
 		"server failure": p.Unknown, "read failure": p.Written, "residual": p.Written, "deny TXT": p.Rejected, "identity changed": p.Conflict,
 	} {
@@ -247,6 +266,23 @@ func TestReceipts(t *testing.T) {
 				t.Fatal("unexpected mutation")
 			}
 		})
+	}
+}
+
+func TestUpdateWithoutEchoedZone(t *testing.T) {
+	a := (&zoneState{mode: "omit zone"}).serve(t)
+	got := a.Write(t.Context(), p.Change{Host: host, Proof: first.Proof, Want: &first.Value})
+	if got.Status != p.Verified || !slices.Equal(readView(t, a).Members, []p.Member{first}) {
+		t.Fatal(got)
+	}
+}
+
+func TestAliasDisappearsDuringReadback(t *testing.T) {
+	a := (&zoneState{mode: "alias disappeared"}).serve(t)
+	want := p.Value{Type: "CNAME", Data: "other.example.org", TTL: 60}
+	got := a.Write(t.Context(), p.Change{Host: host, Proof: "alias", Want: &want})
+	if got.Status != p.Written || got.Reason == "" {
+		t.Fatalf("inconsistent signed observation must remain unverified: %+v", got)
 	}
 }
 
