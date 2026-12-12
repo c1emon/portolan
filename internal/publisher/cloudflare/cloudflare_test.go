@@ -61,7 +61,7 @@ func TestRecordIDs(t *testing.T) {
 		json.NewEncoder(w).Encode(map[string]any{"success": true, "result": map[string]string{"id": id}})
 	}))
 	defer srv.Close()
-	a := &Adapter{cf.NewClient(option.WithBaseURL(srv.URL), option.WithAPIToken("testing"), option.WithMaxRetries(0)), "zone", "example.com"}
+	a := &Adapter{[32]byte{}, cf.NewClient(option.WithBaseURL(srv.URL), option.WithAPIToken("testing"), option.WithMaxRetries(0)), "zone", "example.com"}
 	if s, e := a.Scope(t.Context()); e != nil || s != "cloudflare/account/zone" {
 		t.Fatal(s, e)
 	}
@@ -101,7 +101,7 @@ func TestMismatchedRecordReceipt(t *testing.T) {
 		fmt.Fprint(w, `{"success":true,"result":{"id":"other"}}`)
 	}))
 	defer srv.Close()
-	a := &Adapter{cf.NewClient(option.WithBaseURL(srv.URL), option.WithAPIToken("testing"), option.WithMaxRetries(0)), "zone", "example.com"}
+	a := &Adapter{[32]byte{}, cf.NewClient(option.WithBaseURL(srv.URL), option.WithAPIToken("testing"), option.WithMaxRetries(0)), "zone", "example.com"}
 	v, err := a.Read(t.Context(), "a.example.com")
 	if err != nil {
 		t.Fatal(err)

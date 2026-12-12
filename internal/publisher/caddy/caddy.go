@@ -172,7 +172,10 @@ func (a *Adapter) Write(ctx context.Context, c p.Change) p.Result {
 }
 func (a *Adapter) Prepare(ctx context.Context, c p.Change, adopt bool) (func() p.Result, p.Result) {
 	server, rs, tag, e := a.load(ctx)
-	if e != nil || tag == "" {
+	if e != nil {
+		return nil, p.Result{Status: p.Rejected, Recovery: p.Retry, Reason: "preflight unavailable"}
+	}
+	if tag == "" {
 		return nil, p.Result{Status: p.Rejected, Reason: "missing Caddy precondition"}
 	}
 	v, i := inspect(rs, c.Host, tag, a.Insert)
@@ -203,16 +206,29 @@ func (a *Adapter) Prepare(ctx context.Context, c p.Change, adopt bool) (func() p
 		rs[i]["@id"] = raw(id)
 	}
 	server["routes"] = raw(rs)
+	body := raw(server)
 	return func() p.Result {
-		res, e := a.request(ctx, "PATCH", raw(server), tag)
+		res, e := a.request(ctx, "PATCH", body, tag)
 		if e != nil {
 			return p.Result{Status: p.Unknown, Reason: "Caddy response unavailable"}
 		}
 		defer res.Body.Close()
 		if res.StatusCode/100 != 2 {
-			return p.Result{Status: p.Rejected, Reason: fmt.Sprintf("Caddy HTTP %d", res.StatusCode)}
+			return p.Result{Status: p.Rejected, Recovery: p.HTTPRecovery(res.StatusCode), Code: res.StatusCode, Reason: fmt.Sprintf("Caddy HTTP %d", res.StatusCode)}
 		}
 		return p.Result{Status: p.Written, ID: id}
 	}, p.Result{}
 }
 func (a *Adapter) Binding() string { return a.Server + "|" + a.Listen + "|" + a.URL }
+
+func (a *Adapter) Snapshot(ctx context.Context) (string, func(string) (p.View, error), error) {
+	_, routes, tag, err := a.load(ctx)
+	return "caddy/" + a.Identity, func(host string) (p.View, error) {
+		v, _ := inspect(routes, host, tag, a.Insert)
+		return v, nil
+	}, err
+}
+
+func (a *Adapter) Connection() [32]byte {
+	return p.Connection(a.URL, a.Server, a.Identity, a.Listen, a.Token, fmt.Sprint(a.Insert))
+}

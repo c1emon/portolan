@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/c1emon/portolan/internal/publication"
+	"github.com/c1emon/portolan/internal/publisher"
 	"github.com/miekg/dns"
 )
 
@@ -178,4 +179,8 @@ func (a *Adapter) Scope(ctx context.Context) (string, error) {
 		return "", errors.New("zone identity mismatch")
 	}
 	return "rfc2136/" + normalize(a.zone) + "/" + a.identity, nil
+}
+
+func (a *Adapter) Connection() [32]byte {
+	return publisher.Connection(a.server, a.zone, a.key, a.identity, a.client.TsigSecret[a.key])
 }

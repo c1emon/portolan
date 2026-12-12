@@ -133,6 +133,27 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "administrator required", 403)
 		return
 	}
+	if r.Method == "GET" {
+		switch r.URL.Path {
+		case "/status", "/status/sources", "/status/targets", "/status/failures":
+			section := strings.TrimPrefix(r.URL.Path, "/status/")
+			if section == "/status" {
+				section = "overview"
+			}
+			a.Engine.mu.Lock()
+			if !a.Engine.allowed(r.Context()) {
+				a.Engine.mu.Unlock()
+				http.Error(w, "authorization revoked", 403)
+				return
+			}
+			result := a.Engine.status(section)
+			a.Engine.mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "no-store")
+			_ = json.NewEncoder(w).Encode(result)
+			return
+		}
+	}
 	if r.URL.Path == "/plan" && r.Method == "GET" {
 		report := a.Engine.Plan(r.Context())
 		if stillAuthorized() {
@@ -245,15 +266,41 @@ func (a *API) Reconcile(ctx context.Context, interval time.Duration, refresh fun
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	a.Notify()
+	var done chan error
+	var wake chan struct{}
+	pending := false
 	for {
 		select {
 		case <-ctx.Done():
+			if done != nil {
+				<-done
+			}
 			return ctx.Err()
+		case err := <-done:
+			done = nil
+			if err != nil {
+				return err
+			}
+			if !pending {
+				continue
+			}
+			pending = false
 		case <-ticker.C:
 		case <-a.Wake:
 		}
-		if _, e := a.Engine.run(ctx, "", refresh); e != nil {
-			return e
+		if refresh != nil {
+			refresh()
 		}
+		if done != nil {
+			pending = true
+			select {
+			case wake <- struct{}{}:
+			default:
+			}
+			continue
+		}
+		done = make(chan error, 1)
+		wake = make(chan struct{}, 1)
+		go func(ch chan error, w <-chan struct{}) { _, err := a.Engine.run(ctx, "", w); ch <- err }(done, wake)
 	}
 }

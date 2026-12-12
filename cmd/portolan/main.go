@@ -41,7 +41,7 @@ func main() {
 }
 func run(ctx context.Context, args []string) error {
 	if len(args) < 1 {
-		return fmt.Errorf("usage: portolan agent|controller CONFIG, plan, apply|adopt|resolve-unowned CONFIRMATION, transfer ENTRY FROM TO")
+		return fmt.Errorf("usage: portolan agent|controller CONFIG, status [sources|targets|failures], plan, apply|adopt|resolve-unowned CONFIRMATION, transfer ENTRY FROM TO")
 	}
 	switch args[0] {
 	case "agent", "controller":
@@ -52,7 +52,7 @@ func run(ctx context.Context, args []string) error {
 			return runAgent(ctx, args[1])
 		}
 		return serve(ctx, args[1])
-	case "plan", "apply", "adopt", "resolve-unowned", "transfer":
+	case "status", "plan", "apply", "adopt", "resolve-unowned", "transfer":
 		return client(ctx, args)
 	}
 	return fmt.Errorf("unknown command")
@@ -310,10 +310,16 @@ func serve(ctx context.Context, path string) error {
 	configure := func(c config.Controller, startup bool) ([]string, error) {
 		tokens, err := c.Tokens()
 		if err != nil {
+			if !startup {
+				eng.ConfigRejected(true)
+			}
 			return nil, err
 		}
 		ad, err := c.Adapters()
 		if err != nil {
+			if !startup {
+				eng.ConfigRejected(true)
+			}
 			return nil, err
 		}
 		return api.Configure(ctx, c.Platform, ad, tokens, startup)
@@ -326,7 +332,13 @@ func serve(ctx context.Context, path string) error {
 		log.Printf("awaiting target identity: %v", offline)
 	}
 	const interval = 5 * time.Second
-	retryAt := time.Now().Add(interval)
+	var lastReloadError string
+	reportReload := func(err error) {
+		if err.Error() != lastReloadError {
+			lastReloadError = err.Error()
+			log.Print(err)
+		}
+	}
 	srv := http.Server{Addr: cfg.Listen, Handler: api, ReadHeaderTimeout: 5 * time.Second}
 	done := make(chan error, 1)
 	cert, key := cfg.Cert, cfg.Key
@@ -342,29 +354,32 @@ func serve(ctx context.Context, path string) error {
 	defer stop()
 	reload := func() {
 		var next config.Controller
-		if e = config.Read(path, &next); e != nil {
-			log.Print(e)
-		} else if !reflect.DeepEqual(cfg, next) {
+		if err := config.Read(path, &next); err != nil {
+			eng.ConfigRejected(true)
+			reportReload(err)
+		} else if reflect.DeepEqual(cfg, next) {
+			eng.ConfigRejected(false)
+			lastReloadError = ""
+		} else {
 			if next.Database != cfg.Database || next.Listen != cfg.Listen || next.Cert != cfg.Cert || next.Key != cfg.Key {
-				log.Print("listener and database changes require restart")
+				eng.ConfigRejected(true)
+				reportReload(errors.New("listener and database changes require restart"))
 			} else if remaining, err := configure(next, false); err != nil {
-				log.Print(err)
+				reportReload(err)
 			} else {
+				lastReloadError = ""
 				offline = remaining
-				retryAt = time.Now().Add(interval)
 				cfg = next
 			}
 		}
-		if len(offline) > 0 && !time.Now().Before(retryAt) {
+		if len(offline) > 0 && eng.RetryDue(offline) {
 			remaining, err := configure(cfg, true)
 			if err != nil {
 				log.Print(err)
 			} else {
 				offline = remaining
 			}
-			retryAt = time.Now().Add(interval)
 		}
-
 	}
 	reconcile := make(chan error, 1)
 	go func() { reconcile <- api.Reconcile(sub, interval, reload) }()
@@ -388,7 +403,17 @@ func client(ctx context.Context, args []string) error {
 	}
 	method := "POST"
 	q := controller.Request{}
+	path := args[0]
+	section := "overview"
 	switch args[0] {
+	case "status":
+		method = "GET"
+		if len(args) == 2 && (args[1] == "sources" || args[1] == "targets" || args[1] == "failures") {
+			section = args[1]
+			path += "/" + section
+		} else if len(args) != 1 {
+			return errors.New("expected status [sources|targets|failures]")
+		}
 	case "plan":
 		if len(args) != 1 {
 			return fmt.Errorf("plan takes no arguments")
@@ -406,7 +431,7 @@ func client(ctx context.Context, args []string) error {
 		q.Entry, q.From, q.To = args[1], args[2], args[3]
 	}
 	body, _ := json.Marshal(q)
-	r, e := http.NewRequestWithContext(ctx, method, base+"/"+args[0], bytes.NewReader(body))
+	r, e := http.NewRequestWithContext(ctx, method, base+"/"+path, bytes.NewReader(body))
 	if e != nil {
 		return e
 	}
@@ -425,6 +450,13 @@ func client(ctx context.Context, args []string) error {
 	raw, err := io.ReadAll(io.LimitReader(res.Body, 32<<20+1))
 	if err != nil || len(raw) > 32<<20 {
 		return errors.New("incomplete controller response")
+	}
+	if args[0] == "status" {
+		var out controller.Status
+		if issues, err := strict.UnmarshalStrict(raw, &out); res.StatusCode != 200 || err != nil || len(issues) != 0 || out.Section != section || section == "overview" && out.Overview == nil || section == "sources" && out.Sources == nil || section == "targets" && out.Targets == nil || section == "failures" && out.Failures == nil {
+			return fmt.Errorf("invalid status response (HTTP %d)", res.StatusCode)
+		}
+		return json.NewEncoder(os.Stdout).Encode(out)
 	}
 	var out controller.Output
 	if issues, err := strict.UnmarshalStrict(raw, &out); err != nil || len(issues) != 0 || out.Confirmations == nil {

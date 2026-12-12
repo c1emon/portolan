@@ -167,6 +167,7 @@ func (c *Engine) commit(next State, f plan.Platform) error {
 	c.storageErr = c.db.Save("controller", next)
 	if c.storageErr == nil {
 		c.state = next
+		c.inputs++
 		c.revision++
 	}
 	return c.storageErr

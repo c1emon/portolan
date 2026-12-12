@@ -27,7 +27,19 @@ func (c *Engine) StartTargets(ctx context.Context, f plan.Platform, ad map[strin
 	return c.configure(ctx, f, ad, true, nil)
 }
 
-func (c *Engine) configure(ctx context.Context, f plan.Platform, ad map[string]pub.Adapter, starting bool, tokens map[string]string) ([]string, error) {
+func (c *Engine) configure(ctx context.Context, f plan.Platform, ad map[string]pub.Adapter, starting bool, tokens map[string]string) (offline []string, failure error) {
+	var rejected faultKey
+	if !starting {
+		defer func() {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			if failure == nil {
+				c.candidate = nil
+			} else {
+				c.candidate = &rejected
+			}
+		}()
+	}
 	// Isolate the entire candidate, including nested policy and grant maps.
 	raw, err := json.Marshal(f)
 	if err != nil {
@@ -55,15 +67,31 @@ func (c *Engine) configure(ctx context.Context, f plan.Platform, ad map[string]p
 			return nil, fmt.Errorf("target %q belongs to the removed oxidns publisher; use a new ID", id)
 		}
 	}
+	expected := maps.Clone(c.state.Scopes)
 	c.mu.Unlock()
+	if !starting {
+		for id, a := range ad {
+			if c.health.blocked(keyFor(id, "", "identity", a)) {
+				rejected = keyFor(id, "", "identity", a)
+				return nil, fmt.Errorf("unverified target identity %s", id)
+			}
+		}
+	}
 	scopes := map[string]string{}
 	bindings := map[string]string{}
 	writers := map[string]string{}
 	blocked := map[string]bool{}
-	var offline []string
+
 	for id, a := range ad {
 		target := f.Targets[id]
-		scope, err := a.Scope(ctx)
+		p := c.health.identity(ctx, id, a, expected[id])
+		if p.err != nil {
+			rejected = keyFor(id, "", "identity", a)
+		}
+		if p.err == errScopeChanged {
+			return nil, fmt.Errorf("target %s changed scope", id)
+		}
+		scope, err := p.scope, p.err
 		if err != nil || scope == "" {
 			if !starting {
 				if err != nil && target.Type == "rfc2136" {
@@ -149,6 +177,14 @@ func (c *Engine) configure(ctx context.Context, f plan.Platform, ad map[string]p
 		next.Bindings[id] = bindings[id]
 	}
 	next = evolve(next, f)
+	for k, item := range next.Inventory {
+		id := item.Target
+		if (item.Last.Recovery == pub.Permission || item.Last.ReviewInput != "") && c.connections[id] != nil && active[id] != nil && keyFor(id, "", "", c.connections[id]) != keyFor(id, "", "", active[id]) {
+			item.Last.Recovery = ""
+			item.Last.ReviewInput = ""
+			next.Inventory[k] = item
+		}
+	}
 	next.Owners = maps.Clone(next.Owners)
 	next.Provisional = maps.Clone(next.Provisional)
 	next.reconcileOwners()
@@ -161,8 +197,10 @@ func (c *Engine) configure(ctx context.Context, f plan.Platform, ad map[string]p
 	}
 	// Keep accepted entrance identities isolated from candidate binding edits.
 	f.Bindings = slices.Clone(f.Bindings)
+	c.connections = maps.Clone(ad)
 	c.platform, c.adapters = f, active
 	c.configRevision++
+	c.inputs++
 	if tokens != nil {
 		c.tokens = maps.Clone(tokens)
 	}

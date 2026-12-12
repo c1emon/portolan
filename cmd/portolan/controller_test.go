@@ -24,6 +24,10 @@ import (
 
 // A failed candidate cannot rotate identity independently of its policy.
 func TestControllerReloadWhileTargetOffline(t *testing.T) {
+	t.Run("candidate_recovers", func(t *testing.T) { testOfflineReload(t, false) })
+	t.Run("original_recovers", func(t *testing.T) { testOfflineReload(t, true) })
+}
+func testOfflineReload(t *testing.T, invalid bool) {
 	var online atomic.Bool
 	var writes, requests atomic.Int32
 	edge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -55,6 +59,9 @@ func TestControllerReloadWhileTargetOffline(t *testing.T) {
 	cfg := config.Controller{Listen: addr, Database: filepath.Join(dir, "controller.db"), AdminCredential: "TEST_ADMIN", SourceCredentials: map[string]string{"sea": "TEST_SOURCE_1"},
 		Platform:    plan.Platform{BackendSources: map[string]plan.BackendSource{"vip": {Source: "sea", Gateway: "gw/public"}}, Targets: map[string]plan.Target{"edge": {Type: "caddy", Port: 443}}, Policies: map[string]plan.Policy{"publish": {Mode: "auto", Targets: map[string]plan.Options{"edge": {}}}}, Bindings: []plan.Binding{{Source: "sea", Gateway: "gw/public", Listener: "https", DefaultPolicy: "publish", AllowedPolicies: []string{"publish"}, Entrance: "edge", DefaultBackend: "vip", AllowedBackends: []string{"vip"}}}},
 		Connections: map[string]config.Connection{"edge": {URL: edge.URL, Server: "front", Identity: "edge-device", Listen: ":443"}}}
+	if invalid {
+		cfg.Platform.Policies["publish"] = plan.Policy{Mode: "manual", Targets: map[string]plan.Options{"edge": {}}}
+	}
 	writeConfig := func() {
 		b, err := json.Marshal(cfg)
 		if err != nil {
@@ -138,6 +145,18 @@ func TestControllerReloadWhileTargetOffline(t *testing.T) {
 	}
 	if status, _ := request("POST", "/snapshot", "old", body); status != 204 {
 		t.Fatal("old credential lost")
+	}
+	if invalid {
+		online.Store(true)
+		await("rejected candidate blocked recovery of active config", func() bool {
+			status, _ := request("POST", "/snapshot", "old", body)
+			_, out := request("GET", "/plan", "admin", nil)
+			return status == 204 && len(out.Steps) == 1 && out.Steps[0].Action == "create"
+		})
+		if writes.Load() != 0 {
+			t.Fatal("manual policy changed")
+		}
+		return
 	}
 	delete(cfg.Platform.Targets, "legacy")
 	delete(cfg.Connections, "legacy")
