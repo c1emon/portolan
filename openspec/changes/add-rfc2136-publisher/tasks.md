@@ -26,4 +26,4 @@
 
 - [x] 4.1 在可销毁的本地 Technitium 主区，用同一受限密钥动态发布两个名称，验证双栈、别名、修改、撤回和手工地址保留。检查服务端拒绝身份 TXT 与手工 TXT 修改，记录版本与权威读回结果。
 - [x] 4.2 单独记录条件转发区的兼容性边界。用本地条件转发区检查本地命中、上游同名应答和不存在名称，验证证据不足时停止写入，按结果限定文档支持范围。
-- [ ] 4.3 运行 `go test ./...`、`go build -o /dev/null ./cmd/portolan` 和 `openspec validate add-rfc2136-publisher --strict`，确认既有来源和三种 Publisher 均通过回归。
+- [x] 4.3 运行 `go test ./...`、`go build -o /dev/null ./cmd/portolan` 和 `openspec validate add-rfc2136-publisher --strict`，确认既有来源和三种 Publisher 均通过回归。

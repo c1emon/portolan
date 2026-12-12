@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"fmt"
+	"log"
 	"reflect"
 	"slices"
 	"sync"
@@ -487,6 +488,11 @@ func (c *Engine) run(ctx context.Context, confirmation string, refresh func()) (
 						updated := c.calculate(ctx)
 						c.mu.Unlock()
 						return updated, fmt.Errorf("%s DNS %s: %s", k, result.Status, result.Reason)
+					}
+					if result.Status != pub.Verified {
+						// Background reconciliation has no caller to inspect this
+						// receipt, and a later successful read can replace Last.
+						log.Printf("RFC 2136 %s %s: %s: %s", k, s.Action, result.Status, result.Reason)
 					}
 					break
 				}

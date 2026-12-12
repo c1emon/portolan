@@ -442,3 +442,24 @@ func TestMarkerCollisionWithAdditionalChange(t *testing.T) {
 		t.Fatal("old member replaced before explicit adoption")
 	}
 }
+
+func TestMarkerFailureLeavesIndependentTargetsRunning(t *testing.T) {
+	l, a := markerLab(t)
+	d := route()
+	d.Addresses = []string{"192.0.2.1"}
+	a.drop = true
+	l.accept(snap(1, d))
+	l.run()
+	s := l.step("internal", "A")
+	if s.Last.Status != pub.Unknown || s.Last.Reason == "" || a.writes != 1 {
+		t.Fatal("missing or repeated unknown DNS receipt", s)
+	}
+	if l.step("public", "CNAME").Action != "none" {
+		t.Fatal("independent publisher blocked")
+	}
+	a.drop = false
+	l.run()
+	if s := l.step("internal", "A"); s.Action != "none" || a.writes != 2 {
+		t.Fatal("retry after authoritative preimage", s)
+	}
+}
