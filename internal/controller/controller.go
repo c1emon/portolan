@@ -46,6 +46,9 @@ type Engine struct {
 	beforeSend     func()
 	health         *monitor
 	connections    map[string]pub.Adapter
+	contacts       map[string]time.Time
+	summary        Overview
+	problems       map[string]Failure
 	tokens         map[string]string
 	revision       uint64
 	configRevision uint64
@@ -57,7 +60,7 @@ type Engine struct {
 }
 
 func Open(db store.DB) (*Engine, error) {
-	c := &Engine{health: newMonitor(), busy: map[string]bool{}, epoch: map[string]uint64{}, db: db, state: State{PreviousOwners: map[string]string{}, Sources: map[string]Source{}, Inventory: map[string]plan.Item{}, Owners: map[string]string{}, Scopes: map[string]string{}, Bindings: map[string]string{}, Migrations: map[string][]plan.Item{}}}
+	c := &Engine{contacts: map[string]time.Time{}, health: newMonitor(), busy: map[string]bool{}, epoch: map[string]uint64{}, db: db, state: State{PreviousOwners: map[string]string{}, Sources: map[string]Source{}, Inventory: map[string]plan.Item{}, Owners: map[string]string{}, Scopes: map[string]string{}, Bindings: map[string]string{}, Migrations: map[string][]plan.Item{}}}
 	if err := db.Load("controller", &c.state); err != nil {
 		return nil, err
 	}
@@ -168,6 +171,7 @@ func (c *Engine) accept(ctx context.Context, identity string, s p.Snapshot) erro
 			return fmt.Errorf("stale or conflicting snapshot")
 		}
 		if !old.AwaitingReplay {
+			c.contacts[identity] = c.health.now().UTC()
 			return nil
 		}
 	}
@@ -175,7 +179,11 @@ func (c *Engine) accept(ctx context.Context, identity string, s p.Snapshot) erro
 	next := c.state
 	next.Sources = maps.Clone(next.Sources)
 	next.Sources[identity] = accepted(c.platform, old, s)
-	return c.commit(next, c.platform)
+	err := c.commit(next, c.platform)
+	if err == nil {
+		c.contacts[identity] = c.health.now().UTC()
+	}
+	return err
 }
 func waiting(s p.Snapshot, d p.Declaration) bool {
 	return slices.ContainsFunc(s.Waiting, func(w p.Pending) bool {
@@ -522,7 +530,11 @@ func (c *Engine) Run(ctx context.Context, confirmation string) (plan.Report, err
 			return plan.Report{}, err
 		}
 	}
-	return c.steps(ctx, confirmation, attempted)
+	r, err := c.steps(ctx, confirmation, attempted)
+	if confirmation == "" || r.Receipt != nil {
+		c.remember(r, err)
+	}
+	return r, err
 }
 func (c *Engine) steps(ctx context.Context, confirmation string, attempted map[string]bool) (plan.Report, error) {
 	cache := ctx.Value(roundKey{}).(*round)

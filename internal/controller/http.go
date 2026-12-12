@@ -133,6 +133,27 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "administrator required", 403)
 		return
 	}
+	if r.Method == "GET" {
+		switch r.URL.Path {
+		case "/status", "/status/sources", "/status/targets", "/status/failures":
+			section := strings.TrimPrefix(r.URL.Path, "/status/")
+			if section == "/status" {
+				section = "overview"
+			}
+			a.Engine.mu.Lock()
+			if !a.Engine.allowed(r.Context()) {
+				a.Engine.mu.Unlock()
+				http.Error(w, "authorization revoked", 403)
+				return
+			}
+			result := a.Engine.status(section)
+			a.Engine.mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "no-store")
+			_ = json.NewEncoder(w).Encode(result)
+			return
+		}
+	}
 	if r.URL.Path == "/plan" && r.Method == "GET" {
 		report := a.Engine.Plan(r.Context())
 		if stillAuthorized() {

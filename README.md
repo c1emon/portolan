@@ -84,6 +84,27 @@ export PORTOLAN_URL=http://127.0.0.1:9080
 ./portolan plan
 ```
 
+### Controller status
+
+Use the same administrator token and URL for read-only queries. These commands return the last known control-plane state without contacting publishers. They do not check application health.
+
+```sh
+./portolan status
+./portolan status sources
+./portolan status targets
+./portolan status failures
+```
+
+The overview reports the last reconciliation, pending operations and confirmations. Sources show the accepted version, last contact and waiting count. A repeated version refreshes contact time. Targets show their last observation and consecutive failures. A null timestamp means unknown, including after restart. Silence alone does not withdraw a declaration.
+
+For example, a failed write can appear in the failures list as follows.
+
+```json
+{"Target":"edge","Object":"edge/blog.example.com/SNI/0","Owner":"sea","Backend":"sea-gateway","Stage":"write","Outcome":"not written","Reason":"repair write permission and confirm a new plan","Recovery":"repair_permission","Count":1,"NextRetry":null}
+```
+
+Restore write access and review a new plan before explicitly confirming the step. An ordinary read cannot prove write access. A successful query exits zero even with unresolved problems. Authentication, transport or invalid responses produce a nonzero exit code. See the [publisher contract](docs/publisher-contract.md) for retry and recovery rules.
+
 ### RFC 2136 DNS target
 
 The [manual example](examples/rfc2136/README.md) publishes a dual-stack service and an alias. Configure one authoritative IN zone per target. Pre-create a unique read-only `_portolan-id.<zone>` TXT record for each view. Grant the HMAC-SHA256 TSIG key updates to the selected business names and types and to their TXT markers under `_portolan.<zone>`. Keep other TXT records read-only. Use a protected network. TSIG authenticates DNS over TCP without encrypting it.

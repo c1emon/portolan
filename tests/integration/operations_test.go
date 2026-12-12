@@ -114,11 +114,13 @@ func TestIndependentProgress(t *testing.T) {
 	b := &notifyingMarker{a, make(chan struct{}, 1)}
 	l.ad["edge"] = &pausedTarget{l.targets["edge"], started, resume}
 	l.ad["internal"] = b
-	l.configure()
+	api := &controller.API{Engine: l.engine}
+	setTokens(l, api, map[string]string{"admin-secret": "@admin"})
 	l.accept(snap(1, route()))
 	done := make(chan error, 1)
 	go func() { _, err := l.engine.Run(l.ctx, ""); done <- err }()
 	<-started
+	queryStatus(t, api, "/targets", "admin-secret", 200)
 	select {
 	case <-b.wrote:
 	case <-time.After(3 * time.Second):
