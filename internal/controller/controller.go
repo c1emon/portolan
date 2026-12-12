@@ -156,6 +156,7 @@ func (c *Engine) calculate(ctx context.Context) plan.Report {
 			report.Steps[n].Reason = "waiting for verified entrance " + step.DependsOn
 		}
 	}
+	groupConfirmations(&report)
 	return report
 }
 func (c *Engine) Plan(ctx context.Context) plan.Report {
@@ -164,6 +165,12 @@ func (c *Engine) Plan(ctx context.Context) plan.Report {
 	return c.calculate(ctx)
 }
 func Confirmation(s plan.Step) string {
+	if s.RRset != "" {
+		return s.GroupToken
+	}
+	return memberConfirmation(s)
+}
+func memberConfirmation(s plan.Step) string {
 	i := s.Item
 	i.Action = s.Action
 	if s.Action == "adopt" {
@@ -173,7 +180,7 @@ func Confirmation(s plan.Step) string {
 	i.ObservedAt = time.Time{}
 	i.Last = pub.Result{}
 	if s.Scope != "" {
-		return fmt.Sprintf("%x", sha256.Sum256([]byte(s.Scope+"\x00"+i.Confirmation())))
+		return fmt.Sprintf("%x", sha256.Sum256([]byte(s.Scope+"\x00"+s.PolicyDigest+i.Confirmation())))
 	}
 	return i.Confirmation()
 }
@@ -345,6 +352,12 @@ func executable(action string) bool {
 func approvedMembers(selected plan.Step, r plan.Report) map[string]*pub.Value {
 	allowed := map[string]*pub.Value{}
 	for _, s := range r.Steps {
+		if selected.Scope != "" {
+			if selected.RRset != "" && s.RRset == selected.RRset && s.GroupToken != "" && s.GroupToken == selected.GroupToken && dependencies(s, r) {
+				allowed[s.Proof] = s.Want
+			}
+			continue
+		}
 		if s.Target != selected.Target || s.Key() != selected.Key() && (s.Mode != "auto" || !dependencies(s, r)) {
 			continue
 		}
@@ -418,7 +431,13 @@ func (c *Engine) run(ctx context.Context, confirmation string, refresh func()) (
 				}
 				continue
 			}
-			if attempted[k] && s.Action != "forget" {
+			attemptKey := k
+			if s.RRset != "" {
+				attemptKey = s.RRset
+			} else if s.Scope != "" && s.Action == "update" && s.Confirmed != nil && s.Confirmed.Data == s.Want.Data {
+				attemptKey += "/ttl"
+			}
+			if attempted[attemptKey] && s.Action != "forget" {
 				continue
 			}
 			if !executable(s.Action) {
@@ -437,7 +456,7 @@ func (c *Engine) run(ctx context.Context, confirmation string, refresh func()) (
 			} else if s.Mode != "auto" && !finishDelete {
 				continue
 			}
-			attempted[k] = true
+			attempted[attemptKey] = true
 			progress = true
 			i := s.Item
 			if s.Action == "forget" {
@@ -459,9 +478,15 @@ func (c *Engine) run(ctx context.Context, confirmation string, refresh func()) (
 					}
 				}
 				if c.platform.Targets[s.Target].Type == "rfc2136" {
-					if _, err := c.mutateDNS(ctx, s, r); err != nil {
+					result, err := c.mutateDNS(ctx, s, r)
+					if err != nil {
 						c.mu.Unlock()
 						return r, err
+					}
+					if confirmation != "" && result.Status != pub.Verified {
+						updated := c.calculate(ctx)
+						c.mu.Unlock()
+						return updated, fmt.Errorf("%s DNS %s: %s", k, result.Status, result.Reason)
 					}
 					break
 				}

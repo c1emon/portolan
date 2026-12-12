@@ -2,8 +2,11 @@ package integration
 
 import (
 	"context"
+	"encoding/json"
+	"net/http/httptest"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/c1emon/portolan/internal/controller"
@@ -142,7 +145,7 @@ func TestMarkerCollision(t *testing.T) {
 }
 
 func TestMarkerRecovery(t *testing.T) {
-	for _, fault := range []string{"missing", "rebound", "foreign", "intact"} {
+	for _, fault := range []string{"missing", "rebound", "foreign", "residual", "intact"} {
 		t.Run(fault, func(t *testing.T) {
 			l, a := markerLab(t)
 			d := route()
@@ -157,6 +160,8 @@ func TestMarkerRecovery(t *testing.T) {
 			l.accept(snap(2, d))
 			interrupt(t, l, a, func() { l.run() })
 			switch fault {
+			case "residual":
+				a.records[host] = append(a.records[host], manualA("192.0.2.1"))
 			case "missing":
 				a.records[host][0] = manualA("192.0.2.2")
 			case "rebound":
@@ -243,5 +248,197 @@ func TestMarkerAdoptionRequiresFreshConfirmation(t *testing.T) {
 	l.run()
 	if l.step("internal", "A").Action != "conflict" || a.writes != 2 {
 		t.Fatal("forgot unmarked member")
+	}
+}
+
+func ttlPolicy(l *lab, mode string, ttl int) {
+	l.policy(func(p *plan.Policy) { p.Mode = mode; p.Targets["internal"] = plan.Options{TTL: &ttl} })
+}
+
+func TestMarkerTTL(t *testing.T) {
+	for _, crash := range []bool{false, true} {
+		l, a := markerLab(t)
+		d := route()
+		d.Addresses = []string{"192.0.2.1", "192.0.2.2", "2001:db8::1"}
+		l.accept(snap(1, d))
+		l.run()
+		ttlPolicy(l, "manual", 120)
+		r := l.run()
+		var token string
+		for _, s := range r.Steps {
+			if s.Target == "internal" && s.Type == "A" {
+				if s.RRset != "internal/"+host+"/A" || controller.Confirmation(s) == "" || token != "" && token != controller.Confirmation(s) {
+					t.Fatal(s)
+				}
+				token = controller.Confirmation(s)
+			}
+		}
+		if a.writes != 3 || token == "" {
+			t.Fatal(r)
+		}
+		shared := d
+		shared.Object = "fxep/alias"
+		l.accept(snap(2, d, shared))
+		if _, err := l.engine.Run(l.ctx, token); err == nil || a.writes != 3 {
+			t.Fatal("reference change did not invalidate group")
+		}
+		token = controller.Confirmation(l.step("internal", "A"))
+		apply := func() {
+			if _, err := l.engine.Run(l.ctx, token); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if crash {
+			interrupt(t, l, a, apply)
+			l.run()
+		} else {
+			apply()
+		}
+		if a.writes != 4 || len(a.last.Approved) != 2 {
+			t.Fatal(a.last)
+		}
+		for _, m := range a.records[host] {
+			if m.Type == "A" && m.TTL != 120 || m.Type == "AAAA" && m.TTL != 60 {
+				t.Fatal(a.records)
+			}
+		}
+		if _, err := l.engine.Run(l.ctx, token); err == nil {
+			t.Fatal("replayed group")
+		}
+	}
+}
+
+func TestMarkerTTLWithMembership(t *testing.T) {
+	l, a := markerLab(t)
+	d := route()
+	d.Addresses = []string{"192.0.2.1", "192.0.2.2"}
+	l.accept(snap(1, d))
+	l.run()
+	d.Addresses = []string{"192.0.2.2", "192.0.2.3"}
+	l.accept(snap(2, d))
+	ttlPolicy(l, "auto", 120)
+	if s := l.step("internal", "A"); s.Want.TTL != 60 || s.Want.Data != "192.0.2.3" {
+		t.Fatal(s)
+	}
+	l.run()
+	if a.writes != 4 || len(a.last.Approved) != 2 || a.last.Want.TTL != 120 {
+		t.Fatal(a.last)
+	}
+	extra := manualA("192.0.2.4")
+	extra.TTL = 120
+	a.records[host] = append(a.records[host], extra)
+	ttlPolicy(l, "auto", 180)
+	l.run()
+	if a.writes != 4 || l.step("internal", "A").Action != "conflict" {
+		t.Fatal("mixed ownership")
+	}
+	l.accept(snap(3))
+	l.run()
+	if !slices.Equal(a.records[host], []pub.Member{extra}) {
+		t.Fatal(a.records)
+	}
+}
+
+func TestMarkerDependencyAndTransfer(t *testing.T) {
+	l, a := markerLab(t)
+	l.policy(func(p *plan.Policy) { p.Targets["internal"] = plan.Options{DependsOn: "edge"} })
+	d := route()
+	l.accept(snap(1, d))
+	l.engine.Plan(l.ctx)
+	if a.writes != 0 {
+		t.Fatal("plan wrote DNS")
+	}
+	l.targets["edge"].pending = true
+	l.run()
+	if a.writes != 0 {
+		t.Fatal("unverified dependency")
+	}
+	l.targets["edge"].pending = false
+	l.run()
+	a.records[host] = nil
+	l.run()
+	if a.writes != 4 {
+		t.Fatal("missing dual-stack drift repair")
+	}
+	l.bind("other", d.Gateway, "sea-edge")
+	shared := d
+	shared.Object = "fxep/alias"
+	other := snap(1, d, shared)
+	other.Source = "other"
+	l.accept(other)
+	if err := l.engine.Transfer(l.ctx, plan.Logical(plan.Claim{Source: "sea", Declaration: d}), "sea", "other"); err != nil {
+		t.Fatal(err)
+	}
+	l.run()
+	other.Version++
+	other.Ready = other.Ready[:1]
+	l.accept(other)
+	l.run()
+	if a.writes != 4 {
+		t.Fatal("rewrote transferred or shared members")
+	}
+	other.Version++
+	other.Ready = nil
+	l.accept(other)
+	l.run()
+	if a.writes != 6 || len(a.records[host]) != 0 {
+		t.Fatal("did not revoke last reference")
+	}
+}
+
+func TestMarkerConfirmationOutput(t *testing.T) {
+	l, a := markerLab(t)
+	d := route()
+	d.Addresses = []string{"192.0.2.1", "192.0.2.2"}
+	l.accept(snap(1, d))
+	l.run()
+	ttlPolicy(l, "manual", 120)
+	api := controller.API{Engine: l.engine}
+	api.SetTokens(map[string]string{"fixture": "@admin"})
+	req := httptest.NewRequest("GET", "/plan", nil)
+	req.Header.Set("Authorization", "Bearer fixture")
+	w := httptest.NewRecorder()
+	api.ServeHTTP(w, req)
+	var out controller.Output
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	token := out.Confirmations["internal/"+host+"/A"]
+	if token == "" || len(out.Confirmations) != 1 {
+		t.Fatal("expected one group confirmation", out.Confirmations)
+	}
+	l.policy(func(p *plan.Policy) {
+		opt := p.Targets["internal"]
+		opt.Record = &plan.Record{Mode: "address", Source: "platform", Addresses: d.Addresses}
+		p.Targets["internal"] = opt
+	})
+	if _, err := l.engine.Run(l.ctx, token); err == nil || a.writes != 2 {
+		t.Fatal("policy source change did not expire approval")
+	}
+	token = controller.Confirmation(l.step("internal", "A"))
+	a.drop = true
+	if _, err := l.engine.Run(l.ctx, token); err == nil || !strings.Contains(err.Error(), "lost before commit") {
+		t.Fatal("missing DNS failure", err)
+	}
+	a.drop = false
+	l.restart()
+	if _, err := l.engine.Run(l.ctx, token); err == nil || a.writes != 3 {
+		t.Fatal("replayed lost group approval")
+	}
+}
+
+func TestMarkerCollisionWithAdditionalChange(t *testing.T) {
+	l, a := markerLab(t)
+	d := route()
+	d.Addresses = []string{"192.0.2.1"}
+	l.accept(snap(1, d))
+	l.run()
+	original := a.records[host][0]
+	a.records[host] = append(a.records[host], manualA("192.0.2.2"))
+	d.Addresses = []string{"192.0.2.2", "192.0.2.3"}
+	l.accept(snap(2, d))
+	l.run()
+	if !slices.Contains(a.records[host], original) {
+		t.Fatal("old member replaced before explicit adoption")
 	}
 }

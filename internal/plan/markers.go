@@ -118,6 +118,10 @@ func checkMarkers(v pub.View, keys []string, inventory map[string]Item) (map[str
 			}
 			before = before && matches(q.Before, q.After, q.Selected)
 			after = after && matches(q.After, q.Before, "")
+			if q.Before != nil && q.After != nil && !sameData(*q.Before, *q.After) {
+				_, oldStillPresent := byValue[[2]string{q.Before.Type, q.Before.Data}]
+				after = after && !oldStillPresent
+			}
 			// A TTL-only update has identical ownership on both sides.
 			if q.Before != nil && q.After != nil && sameData(*q.Before, *q.After) {
 				after = after && current.TTL == q.After.TTL
@@ -239,8 +243,68 @@ func protectMarkers(r *Report, f Platform) {
 		g := Group(s.Target, s.Host)
 		if alias[g] && s.Action != "conflict" && (s.Action == "delete" || s.Type == "CNAME" && s.Action == "wait") {
 			s.Action, s.Reason = "conflict", "withdraw addresses separately before creating CNAME; name availability cannot be proven"
-		} else if adopting[g+"/"+s.Type] && s.Action == "delete" {
+		} else if adopting[g+"/"+s.Type] && (s.Action == "delete" || s.Action == "update" && s.Confirmed != nil && !sameData(*s.Confirmed, *s.Want)) {
 			s.Action, s.Reason = "wait", "retain prior DNS member until explicit adoption"
+		}
+	}
+}
+
+// Stage address changes at the current TTL. Only once membership is stable
+// can a single authorization cover the complete TTL replacement.
+func planTTL(r *Report, f Platform) {
+	sets := map[string][]int{}
+	for n, s := range r.Steps {
+		if f.Targets[s.Target].Type == "rfc2136" && s.Type != "CNAME" {
+			key := Group(s.Target, s.Host) + "/" + s.Type
+			sets[key] = append(sets[key], n)
+		}
+	}
+	for key, indices := range sets {
+		var ttl, count int
+		manual := false
+		for _, m := range r.Steps[indices[0]].Seen.Members {
+			if m.Type == r.Steps[indices[0]].Type {
+				ttl = m.TTL
+				count++
+				manual = manual || m.Proof == ""
+			}
+		}
+		if count == 0 {
+			continue
+		}
+		var updates []int
+		moving := false
+		for _, n := range indices {
+			s := &r.Steps[n]
+			switch s.Action {
+			case "forget", "none":
+				continue
+			case "create", "update":
+				if s.Action == "update" && s.Confirmed != nil && sameData(*s.Confirmed, *s.Want) {
+					updates = append(updates, n)
+					continue
+				}
+				if s.Want.TTL != ttl {
+					original := *s.Want
+					original.TTL = ttl
+					s.Want = &original
+					s.Reason = "apply membership change at current RRset TTL before adjusting TTL"
+				}
+			}
+			moving = true
+		}
+		for _, n := range updates {
+			s := &r.Steps[n]
+			switch {
+			case manual:
+				s.Action, s.Reason = "conflict", "cannot change TTL of "+key+" with unmanaged members"
+			case moving:
+				s.Action, s.Reason = "wait", "waiting for stable RRset membership before TTL change"
+			case len(updates) != count:
+				s.Action, s.Reason = "conflict", "incomplete RRset TTL authorization for "+key
+			case count > 1:
+				s.RRset = key
+			}
 		}
 	}
 }

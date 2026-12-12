@@ -27,6 +27,7 @@ type Item struct {
 	Confirmed       *pub.Value `json:",omitempty"`
 	PendingWrite    *Mutation  `json:",omitempty"`
 	Absent          bool       `json:",omitempty"`
+	Attempt         string     `json:",omitempty"`
 }
 
 func Group(target, host string) string { return target + "/" + host }
@@ -43,6 +44,9 @@ type Step struct {
 	Action, Reason, MemberID string
 	Seen                     pub.View
 	Scope                    string `json:",omitempty"`
+	RRset                    string `json:",omitempty"`
+	GroupToken               string `json:"-"`
+	PolicyDigest             string `json:",omitempty"`
 }
 type Report struct {
 	Recovered map[string]Item `json:"-"`
@@ -207,6 +211,7 @@ func Build(in Input) Report {
 			}
 			old := in.Inventory[i.Key()]
 			i.Confirmed, i.PendingWrite, i.Absent = old.Confirmed, old.PendingWrite, old.Absent
+			i.Attempt = old.Attempt
 			i.RemoteID, i.Proof = old.RemoteID, old.Proof
 			i.Last = old.Last
 			i.Observed, i.ObservedAt = old.Observed, old.ObservedAt
@@ -317,6 +322,15 @@ func Build(in Input) Report {
 		markers := in.Platform.Targets[i.Target].Type == "rfc2136"
 		if markers {
 			s.Scope = in.Scopes[i.Target]
+			options := map[string]Options{}
+			for _, ref := range i.Refs {
+				options[ref.Policy] = Merge(in.Platform.Targets[i.Target].Defaults, in.Platform.Policies[ref.Policy].Targets[i.Target])
+			}
+			raw, err := json.Marshal(options)
+			if err != nil {
+				blocked[g] = "cannot encode DNS policy: " + err.Error()
+			}
+			s.PolicyDigest = fmt.Sprintf("%x", sha256.Sum256(raw))
 		}
 		switch {
 		case in.Errors[g] != "":
@@ -347,6 +361,7 @@ func Build(in Input) Report {
 		}
 	}
 	protectMarkers(&report, in.Platform)
+	planTTL(&report, in.Platform)
 	slices.Sort(report.Issues)
 	return report
 }

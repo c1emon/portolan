@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"fmt"
 	"maps"
 	"time"
@@ -19,21 +20,51 @@ func (c *Engine) settle(r plan.Report) error {
 	return c.save()
 }
 
-// Persist the precise authorization and both possible observations before
-// dispatch. A receipt without verified readback leaves the images intact.
-func (c *Engine) mutateDNS(ctx context.Context, s plan.Step, r plan.Report) (pub.Result, error) {
-	adapter, ok := c.adapters[s.Target].(pub.MarkerAdapter)
-	if !ok {
-		return pub.Result{}, fmt.Errorf("target %s lacks DNS ownership support", s.Target)
+// Steps are sorted by stable inventory key. Bind every member and the
+// verified entrance observation to the same confirmation.
+func groupConfirmations(r *plan.Report) {
+	sets := map[string][]int{}
+	for n, s := range r.Steps {
+		if s.RRset != "" {
+			sets[s.RRset] = append(sets[s.RRset], n)
+		}
 	}
+	for _, indices := range sets {
+		h := sha256.New()
+		first := r.Steps[indices[0]]
+		ready := true
+		for _, n := range indices {
+			s := r.Steps[n]
+			if !dependencies(s, *r) || s.Mode != first.Mode || s.Want.TTL != first.Want.TTL || s.DependsOn != first.DependsOn {
+				ready = false
+			}
+			h.Write([]byte(memberConfirmation(s)))
+		}
+		for _, d := range r.Steps {
+			if d.Target == first.DependsOn && d.Host == first.Host {
+				h.Write([]byte(memberConfirmation(d)))
+			}
+		}
+		token := fmt.Sprintf("%x", h.Sum(nil))
+		for _, n := range indices {
+			if ready {
+				r.Steps[n].GroupToken = token
+			} else {
+				r.Steps[n].Action = "wait"
+				r.Steps[n].Reason = "RRset authorization or entrance dependency incomplete"
+			}
+		}
+	}
+}
+
+func prepareDNS(s plan.Step, keys []string) (plan.Item, error) {
 	i := s.Item
-	before := i.Confirmed
+	var before *pub.Value
 	after := i.Want
 	selected := ""
 	if s.Action == "create" || s.Action == "adopt" {
 		i.Proof = rand.Text()
 		i.RemoteID = ""
-		before = nil
 	}
 	for _, m := range s.Seen.Members {
 		if m.ID != s.MemberID {
@@ -46,36 +77,74 @@ func (c *Engine) mutateDNS(ctx context.Context, s plan.Step, r plan.Report) (pub
 			before = &m.Value
 		}
 	}
-	if s.Action == "adopt" && selected == "" {
-		return pub.Result{}, fmt.Errorf("missing DNS adoption candidate")
+	if s.Action == "adopt" && selected == "" || (s.Action == "delete" || s.Action == "update") && before == nil {
+		return i, fmt.Errorf("missing DNS selection for %s", s.Key())
 	}
-	i.PendingWrite = &plan.Mutation{Before: before, After: after, Selected: selected, Authorization: Confirmation(s), Keys: []string{i.Key()}}
+	i.PendingWrite = &plan.Mutation{Before: before, After: after, Selected: selected, Authorization: Confirmation(s), Keys: keys}
+	i.Attempt = rand.Text()
 	i.Action = s.Action
 	i.Observed = s.Seen
 	i.ObservedAt = time.Now().UTC()
 	i.Last = pub.Result{Status: pub.Unknown}
-	c.state.Inventory[i.Key()] = i
+	return i, nil
+}
+
+// Persist the precise authorization and both possible observations before
+// dispatch. A receipt without verified readback leaves the images intact.
+func (c *Engine) mutateDNS(ctx context.Context, s plan.Step, r plan.Report) (pub.Result, error) {
+	adapter, ok := c.adapters[s.Target].(pub.MarkerAdapter)
+	if !ok {
+		return pub.Result{}, fmt.Errorf("target %s lacks DNS ownership support", s.Target)
+	}
+	steps := []plan.Step{s}
+	keys := []string{s.Key()}
+	approved := approvedMembers(s, r)
+	if s.RRset != "" {
+		for _, other := range r.Steps {
+			if other.RRset == s.RRset && other.Key() != s.Key() {
+				steps = append(steps, other)
+				keys = append(keys, other.Key())
+			}
+		}
+		if len(approved) != len(keys) {
+			return pub.Result{}, fmt.Errorf("incomplete approval for %s", s.RRset)
+		}
+	}
+	pending := map[string]plan.Item{}
+	for _, step := range steps {
+		item, err := prepareDNS(step, keys)
+		if err != nil {
+			return pub.Result{}, err
+		}
+		pending[item.Key()] = item
+	}
+	maps.Copy(c.state.Inventory, pending)
 	if err := c.save(); err != nil {
 		return pub.Result{}, err
 	}
-	change := pub.Change{Host: i.Host, ID: s.MemberID, Proof: i.Proof, Before: s.Seen, Want: after, Approved: map[string]*pub.Value{i.Proof: after}}
+	i := pending[s.Key()]
+	approved[i.Proof] = i.PendingWrite.After
+	change := pub.Change{Host: i.Host, ID: s.MemberID, Proof: i.Proof, Before: s.Seen, Want: i.PendingWrite.After, Approved: approved}
 	send := adapter.Write
 	if s.Action == "adopt" {
 		send = adapter.Adopt
 	}
 	result := send(ctx, change)
-	i.Last = result
-	switch result.Status {
-	case pub.Verified:
-		i.Confirmed = after
-		i.RemoteID = i.Proof
-		i.Absent = after == nil
-		i.PendingWrite = nil
-	case pub.Conflict, pub.Rejected:
-		i.Confirmed = before
-		i.Absent = before == nil
-		i.PendingWrite = nil
+	for key, item := range pending {
+		item.Last = result
+		switch result.Status {
+		case pub.Verified:
+			item.Confirmed = item.PendingWrite.After
+			item.Last.ID = item.Proof
+			item.RemoteID = item.Proof
+			item.Absent = item.Confirmed == nil
+			item.PendingWrite = nil
+		case pub.Conflict, pub.Rejected:
+			item.Confirmed = item.PendingWrite.Before
+			item.Absent = item.Confirmed == nil
+			item.PendingWrite = nil
+		}
+		c.state.Inventory[key] = item
 	}
-	c.state.Inventory[i.Key()] = i
 	return result, c.save()
 }

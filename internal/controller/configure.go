@@ -51,6 +51,9 @@ func (c *Engine) configure(ctx context.Context, f plan.Platform, ad map[string]p
 		scope, err := a.Scope(ctx)
 		if err != nil || scope == "" {
 			if !starting {
+				if err != nil && target.Type == "rfc2136" {
+					return nil, fmt.Errorf("unverified target identity %s: %w", id, err)
+				}
 				return nil, fmt.Errorf("unverified target identity %s", id)
 			}
 			blocked[target.Type] = true
