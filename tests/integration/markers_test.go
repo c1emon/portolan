@@ -523,3 +523,38 @@ func TestMarkerAliasDeleteBindsReplacement(t *testing.T) {
 		t.Fatal("fresh approval must only remove alias", err)
 	}
 }
+
+func TestMarkerAddressReplacementWaitsForEntrance(t *testing.T) {
+	for _, ip := range []string{"2001:db8::1", "192.0.2.3"} {
+		t.Run(ip, func(t *testing.T) {
+			l, a := markerLab(t)
+			l.policy(func(p *plan.Policy) { p.Targets["internal"] = plan.Options{DependsOn: "edge"} })
+			d := route()
+			d.Addresses = []string{"192.0.2.1", "192.0.2.2"}
+			l.accept(snap(1, d))
+			l.run()
+			original := slices.Clone(a.records[host])
+			if len(original) != 2 {
+				t.Fatal("missing initial A records")
+			}
+			l.targets["edge"].pending = true
+			d.Addresses = []string{ip}
+			l.accept(snap(2, d))
+			l.run()
+			if !slices.Equal(original, a.records[host]) || a.writes != 2 {
+				t.Fatal("deleted addresses before entrance verification")
+			}
+			l.targets["edge"].pending = false
+			l.run()
+			if len(a.records[host]) != 1 || a.records[host][0].Data != ip {
+				t.Fatal("replacement did not resume")
+			}
+			l.targets["edge"].pending = true
+			l.accept(snap(3))
+			l.run()
+			if len(a.records[host]) != 0 {
+				t.Fatal("independent address withdrawal blocked")
+			}
+		})
+	}
+}

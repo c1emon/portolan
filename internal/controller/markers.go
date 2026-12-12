@@ -35,14 +35,14 @@ func bindDNSRemovals(r *plan.Report) {
 			if next.Target != old.Target || next.Host != old.Host || next.Want == nil {
 				continue
 			}
-			// Removing the alias starts a migration. A standalone withdrawal
-			// has no replacement and needs no live entrance.
-			if old.Type == "CNAME" && !dependencies(next, *r) {
+			// A replacement can span address families or shrink an RRset.
+			// Only a standalone withdrawal has no replacement to check.
+			if !dependencies(next, *r) {
 				step.Action = "wait"
-				step.Reason = "retain CNAME until replacement entrance is verified: " + next.DependsOn
+				step.Reason = "retain " + old.Type + " until replacement entrance is verified: " + next.DependsOn
 				break
 			}
-			if old.Type == "CNAME" && next.Mode == "manual" {
+			if next.Mode == "manual" {
 				step.Mode = "manual"
 			}
 			h.Write([]byte(memberConfirmation(next)))
