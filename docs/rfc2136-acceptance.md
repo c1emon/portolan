@@ -27,6 +27,10 @@ Adapter 的 Scope 核实主区 SOA 和身份成功。用同一密钥分别尝试
 
 另在 `pool.apps.primary.test` 创建两个 A（192.0.2.12、192.0.2.13），一次 Write 携带另一成员的 Approved，将两条 TTL 从 60 秒调整为 120 秒，分别撤回成功。对预置的 `alias.apps.primary.test` CNAME 执行 Adopt，读回确认新 Proof 生效，目标和 TTL 不变，随后撤回成功。这两项只验证协议适配层，未在容器联测中执行 CLI 确认流程。
 
+## 别名一致性复测
+
+在提交 `d168ca7` 加入跨查询一致性检查后，使用同版本的本地 Technitium 主区复测。Adapter 创建、修改、撤回 CNAME 均返回 Verified。分别指向双栈目标和不存在的目标时，原名称的 NS、A、AAAA、CNAME 四次查询返回一致的别名和 TTL。撤回后，这四种查询和标记 TXT 查询均返回权威 NXDOMAIN。
+
 ## 条件转发区
 
 第一台将 `forward.test` 转发到第二台的同名主区，并在本地预置身份 TXT 和一条 A。分别对第一台发送带签名的查询，结果如下。
