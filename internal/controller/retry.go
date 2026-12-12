@@ -41,11 +41,12 @@ type probe struct {
 }
 type monitor struct {
 	sync.Mutex
-	gates    sync.Map
-	now      func() time.Time
-	faults   map[faultKey]fault
-	probes   map[faultKey]*probe
-	observed map[faultKey]time.Time
+	gates            sync.Map
+	now              func() time.Time
+	faults           map[faultKey]fault
+	probes           map[faultKey]*probe
+	permissionChecks map[faultKey]time.Time
+	observed         map[faultKey]time.Time
 }
 
 func (m *monitor) gate(scope string) *sync.RWMutex {
@@ -54,7 +55,7 @@ func (m *monitor) gate(scope string) *sync.RWMutex {
 }
 
 func newMonitor() *monitor {
-	return &monitor{now: time.Now, faults: map[faultKey]fault{}, probes: map[faultKey]*probe{}, observed: map[faultKey]time.Time{}}
+	return &monitor{permissionChecks: map[faultKey]time.Time{}, now: time.Now, faults: map[faultKey]fault{}, probes: map[faultKey]*probe{}, observed: map[faultKey]time.Time{}}
 }
 func (m *monitor) blocked(k faultKey) bool {
 	m.Lock()
@@ -72,6 +73,11 @@ func (m *monitor) record(k faultKey, status pub.Outcome, recovery pub.Recovery) 
 			delete(m.faults, k)
 		}
 		if k.stage == "read" {
+			probe := k
+			probe.stage = "permission"
+			if _, ok := m.permissionChecks[probe]; ok {
+				m.permissionChecks[probe] = now.Add(time.Minute)
+			}
 			m.observed[faultKey{target: k.target, connection: k.connection}] = now
 		}
 		return
@@ -141,9 +147,9 @@ func (c *Engine) writeKey(s plan.Step) faultKey {
 	return keyFor(s.Target, s.Key(), "write", c.adapters[s.Target])
 }
 func (c *Engine) paused(s plan.Step) bool {
-	return s.Last.Recovery == pub.Permission || c.health.blocked(c.writeKey(s))
+	return s.Action != "forget" && (s.Last.Recovery == pub.Permission || c.health.blocked(c.writeKey(s)))
 }
-func (c *Engine) outcome(s plan.Step, r pub.Result) {
+func classified(r pub.Result) pub.Result {
 	if r.Recovery == "" {
 		switch r.Status {
 		case pub.Unknown, pub.Written:
@@ -152,7 +158,21 @@ func (c *Engine) outcome(s plan.Step, r pub.Result) {
 			r.Recovery = pub.Review
 		}
 	}
+	return r
+}
+func (c *Engine) outcome(s plan.Step, r pub.Result) {
+	r = classified(r)
 	c.health.record(c.writeKey(s), r.Status, r.Recovery)
+	if r.Recovery == pub.Permission || r.Status == pub.Verified && s.Last.Recovery == pub.Permission {
+		k := keyFor(s.Target, s.Host, "permission", c.adapters[s.Target])
+		c.health.Lock()
+		if r.Status == pub.Verified {
+			delete(c.health.permissionChecks, k)
+		} else {
+			c.health.permissionChecks[k] = c.health.now().Add(time.Minute)
+		}
+		c.health.Unlock()
+	}
 }
 func (c *Engine) recovery(r *plan.Report) {
 	for j := range r.Steps {
@@ -166,4 +186,17 @@ func (c *Engine) recovery(r *plan.Report) {
 			}
 		}
 	}
+}
+
+// RetryDue avoids rebuilding an unchanged offline configuration on every
+// heartbeat. A changed candidate always goes through Configure separately.
+func (c *Engine) RetryDue(offline []string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, id := range offline {
+		if !c.health.blocked(keyFor(id, "", "identity", c.connections[id])) {
+			return true
+		}
+	}
+	return false
 }

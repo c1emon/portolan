@@ -348,8 +348,8 @@ func serve(ctx context.Context, path string) error {
 	defer stop()
 	reload := func() {
 		var next config.Controller
-		if e = config.Read(path, &next); e != nil {
-			log.Print(e)
+		if err := config.Read(path, &next); err != nil {
+			reportReload(err)
 		} else if !reflect.DeepEqual(cfg, next) {
 			if next.Database != cfg.Database || next.Listen != cfg.Listen || next.Cert != cfg.Cert || next.Key != cfg.Key {
 				log.Print("listener and database changes require restart")
@@ -361,16 +361,14 @@ func serve(ctx context.Context, path string) error {
 				cfg = next
 			}
 		}
-		if len(offline) > 0 && reflect.DeepEqual(cfg, next) {
+		if len(offline) > 0 && reflect.DeepEqual(cfg, next) && eng.RetryDue(offline) {
 			remaining, err := configure(cfg, true)
 			if err != nil {
 				log.Print(err)
 			} else {
 				offline = remaining
 			}
-
 		}
-
 	}
 	reconcile := make(chan error, 1)
 	go func() { reconcile <- api.Reconcile(sub, interval, reload) }()

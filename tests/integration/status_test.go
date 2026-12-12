@@ -76,7 +76,7 @@ func TestStatusCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 	l := setup(t)
-	a := &deniedTarget{l.targets["edge"], true}
+	a := &deniedTarget{target: l.targets["edge"], denied: true}
 	l.ad["edge"] = a
 	l.policy(edgeOnly)
 	api := &controller.API{Engine: l.engine}

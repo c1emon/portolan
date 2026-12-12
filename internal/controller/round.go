@@ -3,18 +3,20 @@ package controller
 import (
 	"context"
 	"errors"
-	pub "github.com/c1emon/portolan/internal/publisher"
 	"maps"
 	"sync"
+
+	pub "github.com/c1emon/portolan/internal/publisher"
 )
 
 // A round belongs to one caller. No observation survives into another Run.
 type roundKey struct{}
 type round struct {
-	only    string
-	epochs  map[string]uint64
-	config  uint64
-	targets map[string]*observations
+	automatic bool
+	only      string
+	epochs    map[string]uint64
+	config    uint64
+	targets   map[string]*observations
 }
 type observations struct {
 	scope  string
@@ -137,6 +139,7 @@ func (c *Engine) independent(ctx context.Context, attempted map[string]bool) err
 			child := newRound(ctx)
 			cache := child.Value(roundKey{}).(*round)
 			cache.only = id
+			cache.automatic = true
 			tried := map[string]bool{}
 			_, err := c.steps(child, "", tried)
 			mu.Lock()

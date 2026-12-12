@@ -230,5 +230,5 @@ func (a *Adapter) Snapshot(ctx context.Context) (string, func(string) (p.View, e
 }
 
 func (a *Adapter) Connection() [32]byte {
-	return p.Connection(a.URL, a.Server, a.Identity, a.Listen, a.Token)
+	return p.Connection(a.URL, a.Server, a.Identity, a.Listen, a.Token, fmt.Sprint(a.Insert))
 }

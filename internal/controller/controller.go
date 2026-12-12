@@ -2,10 +2,8 @@ package controller
 
 import (
 	"context"
-
 	"crypto/sha256"
 	"fmt"
-
 	"maps"
 	"reflect"
 	"slices"
@@ -252,7 +250,28 @@ func (c *Engine) observeTargets(ctx context.Context, in plan.Input) plan.Report 
 	for _, i := range c.state.Inventory {
 		add(i.Target, i.Host)
 	}
+	// Permission denial suppresses only automatic probes of this name.
+	// Explicit plans still require live observations for a new approval.
+	deferred := map[string]bool{}
+	if cache, _ := ctx.Value(roundKey{}).(*round); cache != nil && cache.automatic {
+		for _, item := range c.state.Inventory {
+			if item.Last.Recovery != pub.Permission || cache.only != "" && cache.only != item.Target {
+				continue
+			}
+			k := keyFor(item.Target, item.Host, "permission", c.adapters[item.Target])
+			c.health.Lock()
+			now := c.health.now()
+			if now.Before(c.health.permissionChecks[k]) {
+				deferred[plan.Group(item.Target, item.Host)] = true
+			}
+			c.health.Unlock()
+		}
+	}
 	for g, n := range names {
+		if deferred[g] {
+			in.Errors[g] = "waiting for write permission"
+			continue
+		}
 		if cache, _ := ctx.Value(roundKey{}).(*round); cache != nil && cache.only != "" && cache.only != n[0] {
 			in.Errors[g] = "awaiting observation"
 			continue
@@ -526,6 +545,7 @@ func (c *Engine) Run(ctx context.Context, confirmation string) (plan.Report, err
 	ctx = newRound(ctx)
 	attempted := map[string]bool{}
 	if confirmation == "" {
+		ctx.Value(roundKey{}).(*round).automatic = true
 		if err := c.independent(ctx, attempted); err != nil {
 			return plan.Report{}, err
 		}

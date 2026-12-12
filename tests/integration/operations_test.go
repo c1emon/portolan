@@ -4,6 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
 	"github.com/c1emon/portolan/internal/controller"
 	"github.com/c1emon/portolan/internal/plan"
 	p "github.com/c1emon/portolan/internal/publication"
@@ -13,13 +21,6 @@ import (
 	"github.com/c1emon/portolan/internal/publisher/rfc2136"
 	cf "github.com/cloudflare/cloudflare-go/v7"
 	"github.com/cloudflare/cloudflare-go/v7/option"
-	"net/http"
-	"net/http/httptest"
-	"path/filepath"
-	"strings"
-	"sync/atomic"
-	"testing"
-	"time"
 )
 
 type counted struct {
@@ -308,8 +309,13 @@ func TestLateReceipt(t *testing.T) {
 type deniedTarget struct {
 	*target
 	denied bool
+	reads  int
 }
 
+func (a *deniedTarget) Read(ctx context.Context, h string) (pub.View, error) {
+	a.reads++
+	return a.target.Read(ctx, h)
+}
 func (a *deniedTarget) Write(ctx context.Context, ch pub.Change) pub.Result {
 	if a.denied {
 		a.writes++
@@ -319,14 +325,18 @@ func (a *deniedTarget) Write(ctx context.Context, ch pub.Change) pub.Result {
 }
 func TestPermissionRetry(t *testing.T) {
 	l := setup(t)
-	a := &deniedTarget{l.targets["edge"], true}
+	a := &deniedTarget{target: l.targets["edge"], denied: true}
 	l.ad["edge"] = a
 	l.policy(edgeOnly)
 	l.accept(snap(1, route()))
 	old := controller.Confirmation(l.step("edge", "SNI"))
 	l.run()
 	a.denied = false
+	before := a.reads
 	l.run()
+	if a.reads != before {
+		t.Fatal("permission wait probed too frequently")
+	}
 	l.restart()
 	l.run()
 	s := l.step("edge", "SNI")

@@ -193,7 +193,7 @@ func receipt(s plan.Step, result pub.Result) *plan.Receipt {
 	if s.RRset != "" {
 		key = s.RRset
 	}
-	return &plan.Receipt{Step: key, Action: s.Action, Result: result}
+	return &plan.Receipt{Step: key, Action: s.Action, Result: classified(result)}
 }
 
 type executionError struct{ *plan.Receipt }
@@ -221,7 +221,7 @@ func (c *Engine) dispatch(ctx context.Context, s plan.Step, send func() pub.Resu
 	delete(c.busy, scope)
 	c.epoch[s.Target]++
 	c.revision++
-	return result
+	return classified(result)
 }
 
 // Older observers may have left mu before the busy flag was published.

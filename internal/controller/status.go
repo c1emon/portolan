@@ -43,6 +43,7 @@ type Failure struct {
 	Reason                                string
 	Recovery                              pub.Recovery
 	Count                                 int
+	ObservedAt                            *time.Time
 	NextRetry                             *time.Time
 }
 
@@ -82,7 +83,7 @@ func (c *Engine) remember(r plan.Report, err error) {
 			continue
 		}
 		f := problem(s)
-		if dependencies(s, r) && (s.Action == "adopt" || s.Action == "resolve-unowned" || executable(s.Action) && (s.Mode == "manual" || s.Last.Recovery == pub.Permission)) {
+		if s.Last.Recovery == pub.Permission || dependencies(s, r) && (s.Action == "adopt" || s.Action == "resolve-unowned" || executable(s.Action) && (s.Mode == "manual" || s.Last.Recovery == pub.Permission)) {
 			c.summary.AwaitingConfirmation++
 		}
 		c.problems[s.Key()] = f
@@ -136,6 +137,11 @@ func (c *Engine) status(section string) Status {
 	issues := map[string]Failure{}
 	maps.Copy(issues, c.problems)
 	for id, src := range c.state.Sources {
+		for name, b := range src.Backends {
+			if b.Reason != "" && backendAuthorized(c.platform, id, b) {
+				issues["backend/"+id+"/"+name] = Failure{Owner: id, Backend: name, Stage: "source", Reason: "check backend report", Recovery: pub.Review}
+			}
+		}
 		if len(src.Issues)+len(src.Snapshot.Waiting) > 0 {
 			issues["source/"+id] = Failure{Owner: id, Stage: "source", Reason: "check rejected or waiting declarations", Recovery: pub.Review}
 		}
@@ -152,6 +158,7 @@ func (c *Engine) status(section string) Status {
 		}
 		f := problem(plan.Step{Item: i})
 		f.Stage = "write"
+		f.ObservedAt = timestamp(i.ObservedAt)
 		f.classify(status, recovery)
 		issues[k] = f
 	}
@@ -202,7 +209,7 @@ func (c *Engine) status(section string) Status {
 			rows = []Failure{}
 		}
 		slices.SortFunc(rows, func(a, b Failure) int {
-			return cmp.Or(strings.Compare(a.Target, b.Target), strings.Compare(a.Object, b.Object), strings.Compare(a.Stage, b.Stage), strings.Compare(a.Owner, b.Owner))
+			return cmp.Or(strings.Compare(a.Target, b.Target), strings.Compare(a.Object, b.Object), strings.Compare(a.Stage, b.Stage), strings.Compare(a.Owner, b.Owner), strings.Compare(a.Backend, b.Backend))
 		})
 		out.Failures = &rows
 		return out

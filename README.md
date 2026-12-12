@@ -100,7 +100,7 @@ The overview reports the last reconciliation, pending operations and confirmatio
 For example, a failed write can appear in the failures list as follows.
 
 ```json
-{"Target":"edge","Object":"edge/blog.example.com/SNI/0","Owner":"sea","Backend":"sea-gateway","Stage":"write","Outcome":"not written","Reason":"repair write permission and confirm a new plan","Recovery":"repair_permission","Count":1,"NextRetry":null}
+{"Target":"edge","Object":"edge/blog.example.com/SNI/0","Owner":"sea","Backend":"sea-gateway","Stage":"write","Outcome":"not written","Reason":"repair write permission and confirm a new plan","Recovery":"repair_permission","Count":1,"ObservedAt":"2026-12-12T09:00:00Z","NextRetry":null}
 ```
 
 Restore write access and review a new plan before explicitly confirming the step. An ordinary read cannot prove write access. A successful query exits zero even with unresolved problems. Authentication, transport or invalid responses produce a nonzero exit code. See the [publisher contract](docs/publisher-contract.md) for retry and recovery rules.
