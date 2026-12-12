@@ -56,6 +56,13 @@ func (c *Engine) configure(ctx context.Context, f plan.Platform, ad map[string]p
 		}
 	}
 	c.mu.Unlock()
+	if !starting {
+		for id, a := range ad {
+			if c.health.blocked(keyFor(id, "", "identity", a)) {
+				return nil, fmt.Errorf("unverified target identity %s", id)
+			}
+		}
+	}
 	scopes := map[string]string{}
 	bindings := map[string]string{}
 	writers := map[string]string{}
@@ -150,6 +157,13 @@ func (c *Engine) configure(ctx context.Context, f plan.Platform, ad map[string]p
 		next.Bindings[id] = bindings[id]
 	}
 	next = evolve(next, f)
+	for k, item := range next.Inventory {
+		id := item.Target
+		if item.Last.Recovery == pub.Permission && c.connections[id] != nil && active[id] != nil && keyFor(id, "", "", c.connections[id]) != keyFor(id, "", "", active[id]) {
+			item.Last.Recovery = ""
+			next.Inventory[k] = item
+		}
+	}
 	next.Owners = maps.Clone(next.Owners)
 	next.Provisional = maps.Clone(next.Provisional)
 	next.reconcileOwners()

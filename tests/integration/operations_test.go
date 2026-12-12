@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/c1emon/portolan/internal/controller"
 	"github.com/c1emon/portolan/internal/plan"
 	p "github.com/c1emon/portolan/internal/publication"
 	pub "github.com/c1emon/portolan/internal/publisher"
@@ -250,4 +251,69 @@ func TestLateReceipt(t *testing.T) {
 			t.Fatal(a.writes)
 		}
 	}
+}
+
+type deniedTarget struct {
+	*target
+	denied bool
+}
+
+func (a *deniedTarget) Write(ctx context.Context, ch pub.Change) pub.Result {
+	if a.denied {
+		a.writes++
+		return pub.Result{Status: pub.Rejected, Recovery: pub.Permission, Reason: "sensitive denial"}
+	}
+	return a.target.Write(ctx, ch)
+}
+func TestPermissionRetry(t *testing.T) {
+	l := setup(t)
+	a := &deniedTarget{l.targets["edge"], true}
+	l.ad["edge"] = a
+	l.policy(edgeOnly)
+	l.accept(snap(1, route()))
+	old := controller.Confirmation(l.step("edge", "SNI"))
+	l.run()
+	a.denied = false
+	l.run()
+	l.restart()
+	l.run()
+	s := l.step("edge", "SNI")
+	fresh := controller.Confirmation(s)
+	if a.writes != 1 || old == fresh || s.Last.Recovery != pub.Permission {
+		t.Fatal("permission wait lost")
+	}
+	if _, err := l.engine.Run(l.ctx, old); err == nil {
+		t.Fatal("old confirmation accepted")
+	}
+	if _, err := l.engine.Run(l.ctx, fresh); err != nil || a.writes != 2 {
+		t.Fatal(err)
+	}
+}
+
+type unstable struct {
+	*target
+	calls int
+}
+
+func (a *unstable) Scope(context.Context) (string, error) {
+	a.calls++
+	return "", fmt.Errorf("offline")
+}
+func TestRepeatedCandidate(t *testing.T) {
+	l := setup(t)
+	old := l.ad["edge"]
+	a := &unstable{target: l.targets["edge"]}
+	l.ad["edge"] = a
+	for range 4 {
+		if err := l.engine.Configure(l.ctx, l.cfg.Platform, l.ad); err == nil {
+			t.Fatal("offline accepted")
+		}
+		l.accept(snap(1, route()))
+		l.run()
+	}
+	if a.calls != 1 || a.writes != 1 {
+		t.Fatal(a.calls, a.writes)
+	}
+	l.ad["edge"] = old
+	l.configure()
 }

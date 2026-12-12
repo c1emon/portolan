@@ -25,8 +25,16 @@ retry:
 		}
 		return func() pub.Result { return a.Write(ctx, change) }, pub.Result{}
 	}
+	expected := c.state.Scopes[s.Target]
 	c.mu.Unlock()
 	send, result := preflight.Prepare(ctx, change, s.Action == "adopt")
+	if _, shared := a.(pub.Snapshotter); !shared && send != nil {
+		p := c.health.identity(ctx, s.Target, a)
+		if p.err != nil || p.scope != expected {
+			send = nil
+			result = pub.Result{Status: pub.Rejected, Recovery: pub.Retry, Reason: "identity unavailable"}
+		}
+	}
 	c.mu.Lock()
 	if send == nil && generation == c.configRevision {
 		return nil, result
@@ -42,7 +50,7 @@ retry:
 	for _, now := range r.Steps {
 		if now.Key() == s.Key() && now.Action == s.Action && dependencies(now, r) && Confirmation(now) == Confirmation(s) {
 			// A stable scope does not imply the same endpoint or credentials.
-			if generation != c.configRevision {
+			if generation != c.configRevision && (send == nil || keyFor(s.Target, "", "", a) != keyFor(s.Target, "", "", c.adapters[s.Target])) {
 				goto retry
 			}
 			return send, pub.Result{}

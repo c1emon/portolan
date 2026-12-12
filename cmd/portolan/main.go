@@ -326,7 +326,13 @@ func serve(ctx context.Context, path string) error {
 		log.Printf("awaiting target identity: %v", offline)
 	}
 	const interval = 5 * time.Second
-	retryAt := time.Now().Add(interval)
+	var lastReloadError string
+	reportReload := func(err error) {
+		if err.Error() != lastReloadError {
+			lastReloadError = err.Error()
+			log.Print(err)
+		}
+	}
 	srv := http.Server{Addr: cfg.Listen, Handler: api, ReadHeaderTimeout: 5 * time.Second}
 	done := make(chan error, 1)
 	cert, key := cfg.Cert, cfg.Key
@@ -348,21 +354,21 @@ func serve(ctx context.Context, path string) error {
 			if next.Database != cfg.Database || next.Listen != cfg.Listen || next.Cert != cfg.Cert || next.Key != cfg.Key {
 				log.Print("listener and database changes require restart")
 			} else if remaining, err := configure(next, false); err != nil {
-				log.Print(err)
+				reportReload(err)
 			} else {
+				lastReloadError = ""
 				offline = remaining
-				retryAt = time.Now().Add(interval)
 				cfg = next
 			}
 		}
-		if len(offline) > 0 && !time.Now().Before(retryAt) {
+		if len(offline) > 0 && reflect.DeepEqual(cfg, next) {
 			remaining, err := configure(cfg, true)
 			if err != nil {
 				log.Print(err)
 			} else {
 				offline = remaining
 			}
-			retryAt = time.Now().Add(interval)
+
 		}
 
 	}

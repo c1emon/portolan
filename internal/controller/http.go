@@ -245,15 +245,35 @@ func (a *API) Reconcile(ctx context.Context, interval time.Duration, refresh fun
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	a.Notify()
+	var done chan error
+	pending := false
 	for {
 		select {
 		case <-ctx.Done():
+			if done != nil {
+				<-done
+			}
 			return ctx.Err()
+		case err := <-done:
+			done = nil
+			if err != nil {
+				return err
+			}
+			if !pending {
+				continue
+			}
+			pending = false
 		case <-ticker.C:
 		case <-a.Wake:
 		}
-		if _, e := a.Engine.run(ctx, "", refresh); e != nil {
-			return e
+		if refresh != nil {
+			refresh()
 		}
+		if done != nil {
+			pending = true
+			continue
+		}
+		done = make(chan error, 1)
+		go func(ch chan error) { _, err := a.Engine.Run(ctx, ""); ch <- err }(done)
 	}
 }

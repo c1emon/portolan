@@ -511,12 +511,6 @@ func executable(action string) bool {
 // Recalculate before each mutation. Releasing the lock between steps lets new
 // policy and snapshot decisions invalidate queued work.
 func (c *Engine) Run(ctx context.Context, confirmation string) (plan.Report, error) {
-	return c.run(ctx, confirmation, nil)
-}
-func (c *Engine) run(ctx context.Context, confirmation string, refresh func()) (plan.Report, error) {
-	if refresh != nil {
-		refresh()
-	}
 	ctx = newRound(ctx)
 	attempted := map[string]bool{}
 	if confirmation == "" {
