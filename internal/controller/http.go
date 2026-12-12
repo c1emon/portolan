@@ -267,6 +267,7 @@ func (a *API) Reconcile(ctx context.Context, interval time.Duration, refresh fun
 	defer ticker.Stop()
 	a.Notify()
 	var done chan error
+	var wake chan struct{}
 	pending := false
 	for {
 		select {
@@ -292,9 +293,14 @@ func (a *API) Reconcile(ctx context.Context, interval time.Duration, refresh fun
 		}
 		if done != nil {
 			pending = true
+			select {
+			case wake <- struct{}{}:
+			default:
+			}
 			continue
 		}
 		done = make(chan error, 1)
-		go func(ch chan error) { _, err := a.Engine.Run(ctx, ""); ch <- err }(done)
+		wake = make(chan struct{}, 1)
+		go func(ch chan error, w <-chan struct{}) { _, err := a.Engine.run(ctx, "", w); ch <- err }(done, wake)
 	}
 }

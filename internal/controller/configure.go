@@ -179,6 +179,7 @@ func (c *Engine) configure(ctx context.Context, f plan.Platform, ad map[string]p
 	c.connections = maps.Clone(ad)
 	c.platform, c.adapters = f, active
 	c.configRevision++
+	c.inputs++
 	if tokens != nil {
 		c.tokens = maps.Clone(tokens)
 	}

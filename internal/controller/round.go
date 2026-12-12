@@ -4,7 +4,8 @@ import (
 	"context"
 	"errors"
 	"maps"
-	"sync"
+
+	"github.com/c1emon/portolan/internal/plan"
 
 	pub "github.com/c1emon/portolan/internal/publisher"
 )
@@ -14,6 +15,7 @@ type roundKey struct{}
 type round struct {
 	automatic bool
 	only      string
+	entrances map[string]bool
 	epochs    map[string]uint64
 	config    uint64
 	targets   map[string]*observations
@@ -99,62 +101,150 @@ func (c *Engine) syncRound(ctx context.Context) {
 	r.config = c.configRevision
 }
 
-// Run independent work first. A worker sees missing dependencies as waiting.
-// Join its observations for the pass that resolves cross-target dependencies.
-func (c *Engine) independent(ctx context.Context, attempted map[string]bool) error {
+// Dependencies can only point from DNS to an entrance. Start all targets
+// immediately, then wake just the consumers of each completed entrance.
+func (c *Engine) workGraph() (map[string]map[string]bool, uint64) {
 	c.mu.Lock()
-	ids := map[string]bool{}
+	defer c.mu.Unlock()
+	graph := map[string]map[string]bool{}
+	add := func(id, dep string) {
+		if graph[id] == nil {
+			graph[id] = map[string]bool{}
+		}
+		if dep != "" {
+			graph[id][dep] = true
+		}
+	}
 	for _, i := range c.state.Inventory {
-		ids[i.Target] = true
+		add(i.Target, "")
 	}
 	for _, cl := range c.planningInput().Claims {
 		if n, e := c.platform.Select(cl); e == nil {
-			for id := range c.platform.Policies[n].Targets {
-				ids[id] = true
+			for id, options := range c.platform.Policies[n].Targets {
+				add(id, plan.Merge(c.platform.Targets[id].Defaults, options).DependsOn)
 			}
 		}
 	}
-	c.syncRound(ctx)
-	c.mu.Unlock()
-	if len(ids) < 2 {
+	return graph, c.inputs
+}
+
+type workResult struct {
+	id    string
+	cache *round
+	tried map[string]bool
+	err   error
+	crash any
+}
+
+func (c *Engine) independent(ctx context.Context, attempted map[string]bool, wake <-chan struct{}) error {
+	graph, inputs := c.workGraph()
+	if wake == nil && len(graph) < 2 {
 		return nil
 	}
 	parent := ctx.Value(roundKey{}).(*round)
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	slots := make(chan struct{}, 8)
+	c.mu.Lock()
+	c.syncRound(ctx)
+	c.mu.Unlock()
+	const limit = 8
+	done := make(chan workResult, limit)
+	running, queued, finished := map[string]bool{}, map[string]bool{}, map[string]bool{}
+	attempts := map[string]map[string]bool{}
+	var queue []string
+	enqueue := func(id string) {
+		if !queued[id] {
+			queue = append(queue, id)
+			queued[id] = true
+		}
+	}
+	for id := range graph {
+		enqueue(id)
+	}
 	var failure error
 	var crash any
-	for id := range ids {
-		slots <- struct{}{}
-		wg.Go(func() {
-			defer func() {
-				if v := recover(); v != nil {
-					mu.Lock()
-					crash = v
-					mu.Unlock()
-				}
-				<-slots
-			}()
+	for len(running) > 0 || len(queue) > 0 {
+		if ctx.Err() != nil || failure != nil || crash != nil {
+			queue = nil
+			wake = nil
+			if len(running) == 0 {
+				break
+			}
+		}
+		for n := 0; n < len(queue) && len(running) < limit; {
+			id := queue[n]
+			if running[id] {
+				n++
+				continue
+			}
+			queue = append(queue[:n], queue[n+1:]...)
+			delete(queued, id)
+			running[id] = true
 			child := newRound(ctx)
 			cache := child.Value(roundKey{}).(*round)
-			cache.only = id
 			cache.automatic = true
-			tried := map[string]bool{}
-			_, err := c.steps(child, "", tried)
-			mu.Lock()
-			defer mu.Unlock()
-			if err != nil {
-				failure = errors.Join(failure, err)
+			cache.only = id
+			cache.entrances = map[string]bool{}
+			cache.config = parent.config
+			for dep := range graph[id] {
+				if finished[dep] {
+					cache.entrances[dep] = true
+					// Reuse an immutable entrance snapshot; the worker owns its local lookups.
+					if src := parent.targets[dep]; src != nil && src.shared {
+						copy := *src
+						copy.views = maps.Clone(src.views)
+						copy.errors = maps.Clone(src.errors)
+						cache.targets[dep] = &copy
+						cache.epochs[dep] = parent.epochs[dep]
+					}
+				}
 			}
+			tried := attempts[id]
+			if tried == nil {
+				tried = map[string]bool{}
+				attempts[id] = tried
+			}
+			go func() {
+				result := workResult{id: id, cache: cache, tried: tried}
+				defer func() { result.crash = recover(); done <- result }()
+				_, result.err = c.steps(child, "", tried)
+			}()
+		}
+		select {
+		case <-wake:
+			previous := inputs
+			graph, inputs = c.workGraph()
+			for id := range graph {
+				if !running[id] || previous != inputs {
+					delete(attempts, id)
+					delete(finished, id)
+					enqueue(id)
+				}
+			}
+		case result := <-done:
+			id := result.id
+			delete(running, id)
+			if result.crash != nil {
+				crash = result.crash
+			}
+			if result.err != nil {
+				failure = errors.Join(failure, result.err)
+			}
+			if failure != nil || crash != nil || ctx.Err() != nil {
+				continue
+			}
+			finished[id] = true
+			cache := result.cache
 			if cache.config == parent.config {
 				parent.targets[id] = cache.targets[id]
 				parent.epochs[id] = cache.epochs[id]
 			}
-			maps.Copy(attempted, tried)
-		})
+			maps.Copy(attempted, result.tried)
+			for dst, deps := range graph {
+				if deps[id] {
+					enqueue(dst)
+				}
+			}
+		}
 	}
-	wg.Wait()
 	if crash != nil {
 		panic(crash)
 	}

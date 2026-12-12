@@ -3,6 +3,7 @@ package integration
 import (
 	"context"
 	"fmt"
+	"github.com/c1emon/portolan/internal/controller"
 	"github.com/c1emon/portolan/internal/plan"
 	pub "github.com/c1emon/portolan/internal/publisher"
 	"github.com/c1emon/portolan/internal/publisher/cloudflare"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type reviewDNS struct {
@@ -67,5 +69,78 @@ func TestCloudflareListAfterIdentity(t *testing.T) {
 	l.run()
 	if !injected.Load() || posts.Load() != 0 {
 		t.Fatal("stale Cloudflare POST", posts.Load())
+	}
+}
+
+func TestWakeAddsTargetWhileReadBlocked(t *testing.T) {
+	l, a := markerLab(t)
+	started, resume := make(chan struct{}), make(chan struct{})
+	b := &notifyingMarker{a, make(chan struct{}, 1)}
+	l.ad["edge"] = &pausedTarget{l.targets["edge"], started, resume}
+	l.ad["internal"] = b
+	l.policy(edgeOnly)
+	l.accept(snap(1, route()))
+	api := &controller.API{Engine: l.engine, Wake: make(chan struct{}, 1)}
+	ctx, cancel := context.WithCancel(l.ctx)
+	done := make(chan error, 1)
+	go func() { done <- api.Reconcile(ctx, time.Hour, nil) }()
+	defer func() { cancel(); close(resume); <-done }()
+	<-started
+	l.policy(func(p *plan.Policy) { p.Targets["internal"] = plan.Options{} })
+	l.accept(snap(2, route()))
+	api.Notify()
+	select {
+	case <-b.wrote:
+	case <-time.After(3 * time.Second):
+		t.Fatal("new DNS target blocked by unrelated read")
+	}
+}
+
+type slowMarker struct {
+	*markerTarget
+	started, resume chan struct{}
+}
+
+func (a *slowMarker) Read(ctx context.Context, h string) (pub.View, error) {
+	if a.started != nil {
+		close(a.started)
+		a.started = nil
+		<-a.resume
+	}
+	return a.markerTarget.Read(ctx, h)
+}
+
+type announcedTarget struct {
+	*target
+	wrote chan struct{}
+}
+
+func (a *announcedTarget) Write(ctx context.Context, c pub.Change) pub.Result {
+	r := a.target.Write(ctx, c)
+	select {
+	case a.wrote <- struct{}{}:
+	default:
+	}
+	return r
+}
+func TestIndependentDependencyChain(t *testing.T) {
+	l, a := markerLab(t)
+	started, resume := make(chan struct{}), make(chan struct{})
+	l.ad["internal"] = &slowMarker{a, started, resume}
+	b := &announcedTarget{l.targets["public"], make(chan struct{}, 1)}
+	l.ad["public"] = b
+	l.configure()
+	l.accept(snap(1, route()))
+	done := make(chan error, 1)
+	go func() { _, err := l.engine.Run(l.ctx, ""); done <- err }()
+	<-started
+	select {
+	case <-b.wrote:
+	case <-time.After(3 * time.Second):
+		t.Error("independent dependency chain stalled")
+	}
+	close(resume)
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }

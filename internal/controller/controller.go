@@ -49,6 +49,7 @@ type Engine struct {
 	problems       map[string]Failure
 	tokens         map[string]string
 	revision       uint64
+	inputs         uint64
 	configRevision uint64
 	db             store.DB
 	state          State
@@ -272,7 +273,7 @@ func (c *Engine) observeTargets(ctx context.Context, in plan.Input) plan.Report 
 			in.Errors[g] = "waiting for write permission"
 			continue
 		}
-		if cache, _ := ctx.Value(roundKey{}).(*round); cache != nil && cache.only != "" && cache.only != n[0] {
+		if cache, _ := ctx.Value(roundKey{}).(*round); cache != nil && cache.only != "" && cache.only != n[0] && !cache.entrances[n[0]] {
 			in.Errors[g] = "awaiting observation"
 			continue
 		}
@@ -542,11 +543,14 @@ func executable(action string) bool {
 // Recalculate before each mutation. Releasing the lock between steps lets new
 // policy and snapshot decisions invalidate queued work.
 func (c *Engine) Run(ctx context.Context, confirmation string) (plan.Report, error) {
+	return c.run(ctx, confirmation, nil)
+}
+func (c *Engine) run(ctx context.Context, confirmation string, wake <-chan struct{}) (plan.Report, error) {
 	ctx = newRound(ctx)
 	attempted := map[string]bool{}
 	if confirmation == "" {
 		ctx.Value(roundKey{}).(*round).automatic = true
-		if err := c.independent(ctx, attempted); err != nil {
+		if err := c.independent(ctx, attempted, wake); err != nil {
 			return plan.Report{}, err
 		}
 	}
