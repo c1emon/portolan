@@ -19,6 +19,9 @@ type Grant struct {
 	Digest, Version string
 	Active          bool
 	Entry           string
+	// Last authorized policy, including claims still waiting for a backend.
+	// Cleanup authority remains on the individual inventory references.
+	Policy string `json:",omitempty"`
 }
 
 func grantKey(source string, ref p.Ref) string {
@@ -89,7 +92,13 @@ func evolve(next State, f plan.Platform) State {
 			for id := range targets {
 				shared[id] = participants["target/"+plan.Group(id, d.Host)]
 			}
-			g := grantVersion(prior[key], "active", ref, pol, targets, cl.Addresses, cl.Port, pending, next.PreviousOwners[entry], participants[entry], shared)
+			// Keep the legacy digest for allowed domains. Denial must
+			// invalidate a confirmation even if the backend was already pending.
+			phase := "active"
+			if err == plan.ErrDomainDenied {
+				phase = "domain-denied"
+			}
+			g := grantVersion(prior[key], phase, ref, pol, targets, cl.Addresses, cl.Port, pending, next.PreviousOwners[entry], participants[entry], shared)
 			g.Entry = entry
 			intents, invalid := f.ResolveTargets(cl, name, func(id string, _ error) {
 				if rejected[key] == nil {
@@ -103,7 +112,15 @@ func evolve(next State, f plan.Platform) State {
 			if err == nil && pol.Mode == "manual" {
 				manual[key] = name
 			}
-			g.Active = !pol.Retired && err == nil
+			g.Active = err == nil && !pol.Retired
+			if err == nil {
+				g.Policy = name
+			} else if err == plan.ErrDomainDenied && next.Owners[entry] == src {
+				// A new default cannot supersede the frozen policy. Inventory
+				// independently holds ownership through verified retirement,
+				// including for older databases without a saved policy name.
+				g.Active = prior[key].Active && g.Policy != "" && !f.Policies[g.Policy].Retired
+			}
 			grants[key] = g
 		}
 	}

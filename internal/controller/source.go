@@ -62,6 +62,9 @@ func (c *Engine) resolvedClaim(source string, d p.Declaration) (plan.Claim, erro
 	}
 	cl.Path = c.state.Sources[source].Snapshot.Path
 	cl.EntranceID = b.Entrance
+	if !b.AllowsDomain(d.Host) {
+		return cl, plan.ErrDomainDenied
+	}
 
 	name, err := b.SelectBackend(d.Backend)
 	if err != nil {

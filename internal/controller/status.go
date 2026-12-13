@@ -60,6 +60,11 @@ func problem(s plan.Step) Failure {
 		f.Backend = s.Refs[0].Backend
 	}
 	switch {
+	case s.Action == "conflict" && s.Reason == plan.ErrDomainDenied.Error():
+		// A blocked shared step may list only the still-authorized source.
+		// The per-claim failure identifies the actual denied source.
+		f.Reason = plan.ErrDomainDenied.Error()
+		f.Owner, f.Backend = "", ""
 	case s.Action == "conflict":
 		f.Reason = "resolve ownership or configuration conflict"
 	case s.Action == "adopt" || s.Action == "resolve-unowned" || s.Mode == "manual" && executable(s.Action):
@@ -112,14 +117,20 @@ func (c *Engine) remember(r plan.Report) {
 	if len(r.Issues) > 0 {
 		in := c.planningInput()
 		for _, cl := range in.Claims {
+			b, err := c.platform.BindingFor(cl)
+			key := "claim/" + grantKey(cl.Source, cl.Ref)
+			if err == nil && !b.AllowsDomain(cl.Host) {
+				c.problems[key] = Failure{Owner: cl.Source, Object: cl.Host, Stage: "plan", Reason: plan.ErrDomainDenied.Error(), Recovery: pub.Review}
+				continue
+			}
 			if in.PendingBackends[plan.Association{Source: cl.Source, Ref: cl.Ref}] == "" {
 				continue
 			}
 			backend := cl.Backend
-			if b, err := c.platform.BindingFor(cl); err == nil {
+			if err == nil {
 				backend, _ = b.SelectBackend(cl.Backend)
 			}
-			c.problems["claim/"+grantKey(cl.Source, cl.Ref)] = Failure{Owner: cl.Source, Backend: backend, Object: cl.Host, Stage: "plan", Reason: "check backend availability and authorization", Recovery: pub.Review}
+			c.problems[key] = Failure{Owner: cl.Source, Backend: backend, Object: cl.Host, Stage: "plan", Reason: "check backend availability and authorization", Recovery: pub.Review}
 		}
 		if len(c.problems) == 0 {
 			c.problems["plan"] = Failure{Stage: "plan", Reason: "review declaration, policy and ownership issues", Recovery: pub.Review}
