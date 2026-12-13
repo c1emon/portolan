@@ -41,7 +41,8 @@ type Nacos struct {
 }
 
 type Agent struct {
-	Nacos                                                   *Nacos `json:",omitempty"`
+	Docker                                                  *Docker `json:",omitempty"`
+	Nacos                                                   *Nacos  `json:",omitempty"`
 	Source, Controller, CredentialRef, Database, Kubeconfig string
 	Provider, Path                                          string
 	PollSeconds                                             *int
@@ -52,6 +53,9 @@ type Agent struct {
 // PollInterval returns the interval used by the polling providers.
 func (a Agent) PollInterval() (time.Duration, error) {
 	if a.PollSeconds == nil {
+		if a.Provider == "docker" {
+			return time.Minute, nil
+		}
 		return 10 * time.Second, nil
 	}
 	seconds := int64(*a.PollSeconds)
