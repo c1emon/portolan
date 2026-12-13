@@ -31,15 +31,25 @@ func (d DB) Load(key string, out any) error {
 	})
 }
 func (d DB) Save(key string, v any) error {
-	raw, e := json.Marshal(v)
-	if e != nil {
-		return e
-	}
+	return d.SaveBatch(map[string]any{key: v})
+}
+
+// SaveBatch commits related records together or rolls back the entire update.
+func (d DB) SaveBatch(records map[string]any) error {
 	return d.Update(func(tx *bolt.Tx) error {
 		b, e := tx.CreateBucketIfNotExists(bucket)
 		if e != nil {
 			return e
 		}
-		return b.Put([]byte(key), raw)
+		for key, v := range records {
+			raw, err := json.Marshal(v)
+			if err != nil {
+				return err
+			}
+			if err := b.Put([]byte(key), raw); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 }
