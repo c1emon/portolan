@@ -25,7 +25,7 @@ services:
       PORTOLAN_FILE_TOKEN: ${PORTOLAN_FILE_TOKEN:?set file token}
     volumes:
       - ./file.json:/config/file.json:ro
-      - ./services.yaml:/config/services.yaml:ro
+      - ./services:/config/services:ro
       - file-data:/data
 networks:
   discovery:

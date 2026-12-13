@@ -17,7 +17,13 @@ go build ./cmd/portolan
 | wiki.example.com | File，在 services.yaml 定义 docker-traefik | Caddy 转发至 192.0.2.25:8443，内网 A 记录为 192.0.2.25 |
 | blog.example.com | Sea，持续观测 gateway/public | 使用实时 VIP、Caddy 目标默认端口 443；内部 A/AAAA 随 VIP 更新 |
 
-两个域名的公网 DNS 均沿用策略中的 CNAME。Sea 的受管 HTTPRoute 可使用同一后端。File 默认每 10 秒重新打开路径，可用正整数 `pollSeconds` 调整；写入方应在同目录写好完整文件后原子替换。容器使用目录挂载以便看到替换后的文件。
+两个域名的公网 DNS 均沿用策略中的 CNAME。Sea 的受管 HTTPRoute 可使用同一后端。
+
+## 更新业务条目
+
+增改域名、后端地址或端口时，只需修改 [services.yaml](services.yaml)，无需改动 `agent.json` 或重启进程。File Agent 启动时立即读取，之后默认每 10 秒重新打开文件，可用正整数 `pollSeconds` 调整。轮询周期只决定采集频率，目标写入和验证还需要时间。
+
+每次提交完整文档，保留仍需发布的条目。在同一目录写好新文件并确认 Agent 有权读取，再通过重命名原子替换。容器部署请挂载业务文件的父目录，见 [Docker 示例](../docker/README.md#更新业务条目)。用 `portolan status sources` 检查版本和最近联系时间，再用 `portolan plan` 核对授权、冲突及目标变化。
 
 仅列非空 `publications` 会撤回本来源所有后端定义。仅列非空 `backends` 会撤回本来源所有域名声明。完全撤回使用以下单文档内容。
 

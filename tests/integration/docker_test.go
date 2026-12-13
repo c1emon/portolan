@@ -1,21 +1,24 @@
 package integration
 
 import (
-	"github.com/c1emon/portolan/internal/controller"
-	pub "github.com/c1emon/portolan/internal/publisher"
-	"github.com/c1emon/portolan/internal/source/docker"
-	"go.yaml.in/yaml/v3"
 	"os"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/c1emon/portolan/internal/config"
+	"github.com/c1emon/portolan/internal/controller"
 	"github.com/c1emon/portolan/internal/plan"
 	p "github.com/c1emon/portolan/internal/publication"
+	pub "github.com/c1emon/portolan/internal/publisher"
+	"github.com/c1emon/portolan/internal/source/docker"
 	filesource "github.com/c1emon/portolan/internal/source/file"
+	"go.yaml.in/yaml/v3"
 )
 
 const dockerDir = "../../examples/docker/"
+const dockerServices = "services/services.yaml"
 
 func TestDockerBinding(t *testing.T) {
 	var c config.Controller
@@ -34,7 +37,7 @@ func TestDockerBinding(t *testing.T) {
 	if err := c.Platform.Validate(caps); err != nil {
 		t.Fatal(err)
 	}
-	s, err := (filesource.Reader{Source: "one-file", Path: dockerDir + "services.yaml"}).Read()
+	s, err := (filesource.Reader{Source: "one-file", Path: dockerDir + dockerServices}).Read()
 	if err != nil || len(s.Backends) != 1 {
 		t.Fatal(err)
 	}
@@ -76,6 +79,12 @@ func TestDockerExample(t *testing.T) {
 		t.Fatal("invalid compose")
 	}
 	d, file, proxy := compose.Services["docker-agent"], compose.Services["file-agent"], compose.Services["socket-proxy"]
+	if !slices.Contains(file.Volumes, "./services:/config/services:ro") || f.Path != "/config/"+dockerServices {
+		t.Fatal("mount the service directory read-only so atomic file replacement is visible")
+	}
+	if interval, err := f.PollInterval(); err != nil || interval != 5*time.Second {
+		t.Fatal("unexpected File Agent polling interval", interval, err)
+	}
 	if d.Image == "" || d.Image != file.Image || len(proxy.Ports) != 0 || len(proxy.Networks) != 1 || len(d.Environment) != 1 || len(file.Environment) != 1 || d.Environment[a.CredentialRef] == "" || file.Environment[f.CredentialRef] == "" {
 		t.Fatal("compose isolation")
 	}
@@ -89,7 +98,7 @@ func dockerLab(t *testing.T) (*lab, p.Snapshot, p.Snapshot) {
 	l := exampleLab(t, dockerDir+"controller.json")
 	l.domains(0, host)
 	l.domains(1, host)
-	file, e := (filesource.Reader{Source: "one-file", Path: dockerDir + "services.yaml"}).Read()
+	file, e := (filesource.Reader{Source: "one-file", Path: dockerDir + dockerServices}).Read()
 	if e != nil {
 		t.Fatal(e)
 	}
