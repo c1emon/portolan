@@ -1,0 +1,6 @@
+# The File Agent reads this entire document on each poll.
+backends:
+  - name: docker-one
+    addresses: [192.0.2.25]
+    port: 8443
+publications: []

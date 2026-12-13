@@ -12,8 +12,8 @@ Portolan 汇总声明，生成计划，并将所需的入口路由和 DNS 记录
 
 | 概念 | 职责 |
 | --- | --- |
-| Source Provider（来源适配器） | 从文件、Kubernetes Gateway API、Traefik 等系统读取服务发布声明，转换为统一格式。同一 Provider 类型可以配置多个独立的来源实例。 |
-| Agent（采集代理） | 在来源所在环境运行 Provider，主动向 Controller 上报。Controller 也可在本地采集可直接访问的来源。 |
+| Source Provider（来源适配器） | 从文件、Kubernetes Gateway API、Nacos 或 Docker 容器标签读取服务发布声明，转换为统一格式。同一 Provider 类型可以配置多个独立的来源实例。 |
+| Agent（采集代理） | 在来源所在环境运行 Provider，主动向 Controller 上报。本地来源也由独立 Agent 采集，可与 Controller 同机部署。 |
 | Controller（控制器） | 管理来源身份与声明归属，合并期望状态，发现冲突，按发布目标计算差异，协调执行并记录结果。 |
 | Publisher（发布适配器） | 将期望状态映射到具体目标系统，读取现状、应用变更并验证结果。首期关注入口路由和 DNS 两类能力。 |
 
@@ -53,15 +53,17 @@ Caddy 的发布成功条件是目标监听器上实际生效且未被前置规�
 
 ## 首期范围与部署场景
 
-Git 与本地文件共用发布声明格式，分别按提交或文件版本采集。来源配置、回滚及撤销语义见[Git 与 File 发布来源](git-file-sources.md)。
+File Agent 按文件版本采集发布声明。规划中的 Git 来源将复用同一格式，按提交采集。来源配置、回滚及撤销语义见[Git 与 File 发布来源](git-file-sources.md)。
 
-首期聚焦明确域名，以 Sea K3s 集群作为首个适配环境。总体来源范围包括文件、Gateway API 的 `HTTPRoute` 和 Traefik 路由。平台按发布范围选择“入口路由 + DNS”或“仅 DNS”，DNS 指向该范围内客户端可达的入口地址。同一域名可以在不同解析视图拥有不同应答，各视图独立生成计划、验证和撤销。DNS 目标身份应能区分解析视图。
+首期聚焦明确域名，以 Sea K3s 集群作为首个适配环境。当前来源包括文件、Gateway API 的 `HTTPRoute`、Nacos 配置项和 Docker 容器标签。平台按发布范围选择“入口路由 + DNS”或“仅 DNS”，DNS 指向该范围内客户端可达的入口地址。同一域名可以在不同解析视图拥有不同应答，各视图独立生成计划、验证和撤销。DNS 目标身份应能区分解析视图。
 
 Sea 由 `incus-lb-controller` 提供 VIP，OPNsense 已通过 BGP 学到 VIP 路由。Portolan 使用这些现有地址和路由。VIP 分配、BGP 通告及路由配置继续由现有基础设施负责。
 
 Sea Agent 必须配置非空且一一对应的 `gatewayBackends`。Agent 在同一版本快照中分别上报 Gateway 地址观测和 HTTPRoute 发布声明。即使最后一条受管 HTTPRoute 已删除，平台指定的 Gateway 仍须独立跟踪，以便 File 等其他来源继续引用。通配监听器可承接路由明确声明的具体域名。切换到逻辑入口 ID 时需保留已有 Sea 发布的归属和移交记录。
 
-Docker 服务由 Traefik 承接。拟按 Traefik 实例和实际使用的 entryPoint 绑定入口与后端，在专用 entryPoint 或平台允许的 router 范围内，从明确限定域名的规则采集发布，例如正向 Host 条件与路径条件的交集。通配、正则和兜底路由可由 File 另行声明需要发布的具体域名。Traefik API 提供 router 名、规则、有效 entryPoint、运行状态和 service 引用；原始 Docker 自定义标签不在 router 响应中。监听值如 `:443` 不能确定边界可达地址，实际 IP 和映射端口可由 File 独立定义。容器地址属于 Traefik 到应用的一跳。Docker 健康过滤也可能导致 router 暂时消失，撤销判据留待 Traefik 实现规格确定。[Traefik 运行时字段](https://github.com/traefik/traefik/blob/v3.5.0/pkg/config/runtime/runtime_http.go#L68-L78) · [Docker 过滤逻辑](https://github.com/traefik/traefik/blob/v3.5.0/pkg/provider/docker/config.go#L168-L190)
+Docker Agent 通过受限只读代理采集容器标签，每个 Docker 来源绑定一个 Engine。服务通过 `portolan.enable=true` 选择发布，可直接列出具体域名，或从符合 EntryPoint 和 TLS 筛选条件的 Traefik HTTP Router 规则中提取有限的 Host 集合。File Agent 可独立维护稳定入口的地址和端口。Controller 按来源绑定校验域名、后端和策略。
+
+容器停止或健康状态变化不会直接撤销声明。规则无效、缺标或服务消失时，若同域名没有其他一致的就绪贡献，已有引用进入 Waiting。消失默认累计 24 小时有效缺失时间后撤回，也可设为永久保留。同一身份全部副本明确禁用时立即移除该服务贡献。见 [Docker 与 File 部署示例](../examples/docker/README.md)。
 
 | 发布范围 | DNS 记录的期望指向 | 应生成的目标变更 |
 | --- | --- | --- |

@@ -1,0 +1,35 @@
+services:
+  socket-proxy:
+    image: haproxy:3.2-alpine
+    user: "0:0"
+    read_only: true
+    cap_drop: [ALL]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    networks: [discovery]
+  docker-agent:
+    image: ${PORTOLAN_IMAGE:?set PORTOLAN_IMAGE}
+    command: [agent, /config/agent.json]
+    depends_on: [socket-proxy]
+    environment:
+      PORTOLAN_DOCKER_TOKEN: ${PORTOLAN_DOCKER_TOKEN:?set docker token}
+    volumes:
+      - ./agent.json:/config/agent.json:ro
+      - docker-data:/data
+    networks: [default, discovery]
+  file-agent:
+    image: ${PORTOLAN_IMAGE:?set PORTOLAN_IMAGE}
+    command: [agent, /config/file.json]
+    environment:
+      PORTOLAN_FILE_TOKEN: ${PORTOLAN_FILE_TOKEN:?set file token}
+    volumes:
+      - ./file.json:/config/file.json:ro
+      - ./services:/config/services:ro
+      - file-data:/data
+networks:
+  discovery:
+    internal: true
+volumes:
+  docker-data:
+  file-data:

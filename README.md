@@ -1,6 +1,6 @@
 # Portolan
 
-Publish a service hostname to a Caddy TLS ingress, Cloudflare public DNS, or an RFC 2136 authoritative DNS zone from a Kubernetes HTTPRoute, a local YAML file, or a Nacos configuration item.
+Publish a service hostname to a Caddy TLS ingress, Cloudflare public DNS, or an RFC 2136 authoritative DNS zone from a Kubernetes HTTPRoute, a local YAML file, Docker container labels, or a Nacos configuration item.
 
 OxiDNS is deprecated and removed in this release. Old configurations fail at startup or are rejected on reload. [Upgrade and recovery](docs/publisher-contract.md#旧版本升级)
 
@@ -19,6 +19,8 @@ flowchart TD
     k["HTTPRoutes and Gateways"] --> a["Gateway API Agent"]
     f["Local YAML file"] --> b["File Agent"]
     n["Nacos configuration item"] --> c["Nacos Agent"]
+    d["Docker labels via read-only proxy"] --> da["Docker Agent"]
+    da --> ctl
     a --> ctl["Controller checks source permissions and ownership"]
     b --> ctl
     c --> ctl
@@ -31,6 +33,12 @@ flowchart TD
     edge -->|Sea policy requires verified ingress| pub["Publish Cloudflare CNAME"]
     run --> dns["Optional RFC 2136 private zone"]
 ```
+
+### Update services without restarting the Agent
+
+Edit the File Agent's [service document](examples/docker/services/services.yaml) to add a hostname or change a backend address or port. Leave the Agent configuration alone. The Agent opens the configured file at startup and polls it every 10 seconds by default. The [Docker Compose example](examples/docker/README.md#更新业务条目) sets `pollSeconds` to 5 and mounts the parent directory read-only so the Agent sees files replaced by rename. It reads one file, even when the directory contains several.
+
+**Each valid document replaces the source's entire snapshot.** Keep all entries you still want, write the complete YAML to a temporary file in the same directory, then rename it over the original. Check `portolan status sources` and `portolan plan` to see what the Controller accepted and what it will publish. A File backend change also updates dependent Docker publications without changing their source version.
 
 File and Nacos accept the same YAML format. If the file disappears, a Nacos read fails, or the YAML is invalid, the Agent logs the error and retries. The Controller retains the last accepted snapshot. To withdraw everything declared by that source, submit a valid document containing both `backends: []` and `publications: []`.
 
@@ -52,6 +60,8 @@ The example still publishes to Cloudflare. For a private network with Caddy and 
 
 ## Quick start
 
+See the [deployment configuration reference](docs/configuration.md) for parameter tables, defaults, environment variables, and reload behavior.
+
 From the repository root, use Go 1.27.4 to build Portolan and run the local publication scenario. The tests exercise publication, repair of a changed ingress route, and withdrawal using temporary state and test doubles. They require no cluster or cloud credentials.
 
 ```sh
@@ -66,8 +76,9 @@ To connect a live environment, choose a source guide. The Controller, Agents, an
 | Kubernetes Gateway API | [Sea deployment](examples/sea/README.md) covers RBAC, Gateway listener bindings, target setup, and credentials. |
 | Local YAML file | [File and Sea](examples/file/README.md) shows how to define a static backend, reference a Gateway from another source, and transfer hostname ownership. |
 | Nacos 3.x | [Nacos source](examples/nacos/README.md) covers configuration coordinates, read credentials, source permissions, and diagnostic logs. |
+| Docker Engine | [Docker source](examples/docker/README.md) covers explicit hostnames, Traefik HTTP rules, a separate File Agent for the ingress, and the default 24-hour removal grace period. |
 
-Upgrade the Agent, Controller and CLI together. Format 3 requires explicit collections, independent backend grants and a nonempty Gateway mapping. Back up state and follow the [migration procedure](docs/publisher-contract.md#协同升级与退役) before changing versions.
+Upgrade the Agent, Controller and CLI together. Format 3 requires explicit collections and independent backend grants. Only Gateway API Agents require a nonempty `gatewayBackends` mapping. Back up state and follow the [migration procedure](docs/publisher-contract.md#协同升级与退役) before changing versions.
 
 For Sea, configure the target addresses and credentials as described in the guide. Set the publication policy's `mode` to `manual` if you want to review changes before applying them. Start the Controller and Agent in separate terminals.
 
@@ -132,6 +143,7 @@ Supply the credential environment variables referenced by the config. When the A
 ## Development and further reading
 
 - Run `go test ./...` for the full test suite. [Local integration test coverage](examples/sea/README.md#本地验收使用的组件)
+- [Docker and File acceptance tests](docs/docker-acceptance.md) covered Traefik discovery, backend changes, Engine identity checks, and withdrawal with Caddy and Technitium.
 - [Private-network reconciliation tests](docs/controller-acceptance.md) covered 20 hostnames, 80 HTTPS probes, target outages, interrupted writes and credential rotation with Gateway API, Caddy and an RFC 2136 primary zone. This run excluded Cloudflare.
 - The historical Sea and Nacos 3.2.4 deployment test verified IPv4 and IPv6 HTTPS through Caddy and the Gateway, internal DNS answers, and the creation, update, and withdrawal of authoritative Cloudflare CNAME records. [Deployment test results](docs/nacos-acceptance.md)
 - For ownership, adoption, and recovery after partial writes, see the [project requirements](docs/requirements.md) and [publisher contract](docs/publisher-contract.md).

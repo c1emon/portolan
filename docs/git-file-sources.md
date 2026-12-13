@@ -9,7 +9,7 @@ File Agent 已支持以下 YAML 格式。配套配置和迁移步骤见 [File �
 | 类型 | 平台配置 | 采集单位 |
 | --- | --- | --- |
 | Git | 稳定的来源 ID、仓库、分支、仓库内路径、轮询周期、按需引用只读凭据 | 每次先把分支解析为一个 commit，再读取该提交中指定文件，或指定目录下的 YAML 声明文件 |
-| File | 稳定的来源 ID、本地文件路径 | 每实例读取一个完整 YAML 文件。写入方先准备完整内容再原子替换，避免读到编辑中间态 |
+| File | 来源 ID、文件路径、轮询秒数 `pollSeconds` | 启动即读，默认每 10 秒重新打开一个完整 YAML 文件。写入方先准备完整内容再原子替换，避免读到编辑中间态 |
 
 例如，平台将来源 `infra-services` 的默认入口设为 `edge`，授权它定义和引用 `docker-traefik`。下例既定义边界可达的下一跳，又为一个具体域名选用它。
 
@@ -33,7 +33,7 @@ publications:
 
 Agent 复用项目已锁定的 Go YAML v3 解码器，通过节点类型和行号检查字段、列表和重复项。YAML 组织维护该项目，v3 接口已冻结；本仓库用严格解析和显式清空的回归样例覆盖所用行为。[Go YAML](https://github.com/yaml/go-yaml)
 
-Traefik File Provider 面向 Traefik 动态配置，使用文件系统通知，其文档说明单文件挂载在重命名后可能失去关联。Portolan 需要生成带来源版本的完整快照，因此周期重新打开一个路径，沿用已有 Reporter 持久化与重传。容器中可挂载父目录，使路径替换对 Agent 可见。[Traefik File Provider](https://doc.traefik.io/traefik/reference/install-configuration/providers/others/file/)
+日常增改只需替换 `path` 指向的业务文件。Portolan 通过轮询重新打开路径，读取完整快照并由 Reporter 持久化和重传。容器应只读挂载业务文件的父目录，单文件绑定挂载在重命名后可能仍指向旧文件。挂载目录本身应保持不变，Agent 只读取指定文件，不合并目录中的其他 YAML。见 [Compose 挂载和更新步骤](../examples/docker/README.md#更新业务条目)。
 
 ## 快照与撤销
 

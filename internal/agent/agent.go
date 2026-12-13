@@ -76,7 +76,13 @@ func (r Reporter) Report(ctx context.Context, s p.Snapshot) error {
 // ReportVersion returns the version saved for this attempt, even if no receipt arrives.
 // The agent supervisor serializes reports for the database.
 func (r Reporter) ReportVersion(ctx context.Context, s p.Snapshot) (uint64, error) {
-	req, version, err := r.prepare(ctx, s)
+	return r.ReportWithState(ctx, s, nil)
+}
+
+// ReportWithState atomically checkpoints provider state with the exact
+// attempt, even when the semantic snapshot and version are unchanged.
+func (r Reporter) ReportWithState(ctx context.Context, s p.Snapshot, checkpoint func(p.Snapshot) any) (uint64, error) {
+	req, version, err := r.prepare(ctx, s, checkpoint)
 	if err != nil {
 		return version, fmt.Errorf("%w: %w", ErrNotAccepted, err)
 	}
@@ -137,7 +143,7 @@ func receiptError(resp *http.Response) error {
 	return nil
 }
 
-func (r Reporter) prepare(ctx context.Context, s p.Snapshot) (*http.Request, uint64, error) {
+func (r Reporter) prepare(ctx context.Context, s p.Snapshot, checkpoint func(p.Snapshot) any) (*http.Request, uint64, error) {
 	old, err := r.previous(s.Source)
 	if err != nil {
 		return nil, 0, err
@@ -149,7 +155,13 @@ func (r Reporter) prepare(ctx context.Context, s p.Snapshot) (*http.Request, uin
 		if e := s.Validate(); e != nil {
 			return nil, 0, e
 		}
-		if e := r.DB.Save("snapshot", s); e != nil {
+	}
+	if checkpoint != nil || old.Version != s.Version {
+		records := map[string]any{"snapshot": s}
+		if checkpoint != nil {
+			records["providerState"] = checkpoint(s)
+		}
+		if e := r.DB.SaveBatch(records); e != nil {
 			return nil, 0, errors.New("cannot save snapshot version")
 		}
 	}
