@@ -39,6 +39,7 @@ type Binding struct {
 	AllowedPolicies                          []string
 	Entrance, DefaultBackend                 string
 	AllowedBackends                          []string
+	AllowedDomains                           []string `json:"allowedDomains,omitzero"`
 }
 type BackendSource struct{ Source, Gateway string }
 type Platform struct {
@@ -121,6 +122,9 @@ func (f Platform) Select(c Claim) (string, error) {
 	b, err := f.BindingFor(c)
 	if err != nil {
 		return "", err
+	}
+	if !b.AllowsDomain(c.Host) {
+		return "", ErrDomainDenied
 	}
 	if _, err := b.SelectBackend(c.Backend); err != nil {
 		return "", err
@@ -243,6 +247,9 @@ func (f Platform) Validate(caps map[string][]string) error {
 			return fmt.Errorf("duplicate binding for %s/%s/%s", b.Source, b.Gateway, b.Listener)
 		}
 		seen[key] = true
+		if err := b.validateDomains(); err != nil {
+			return err
+		}
 		if !p.Host(b.Source) || (b.Gateway == "") != (b.Listener == "") || (b.Gateway != "" && !p.GatewayRef(b.Gateway)) || !p.Host(b.Entrance) {
 			return fmt.Errorf("invalid entrance binding for %s", b.Source)
 		}

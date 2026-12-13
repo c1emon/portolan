@@ -230,7 +230,7 @@ func (c *Engine) planningInput() plan.Input {
 		for _, d := range v.Active {
 			cl, err := c.resolvedClaim(src, d)
 			cl.Version = c.state.Grants[grantKey(src, d.Ref)].Version
-			if err != nil {
+			if err != nil && err != plan.ErrDomainDenied {
 				in.PendingBackends[plan.Association{Source: src, Ref: d.Ref}] = err.Error()
 			}
 			in.Claims = append(in.Claims, cl)
@@ -336,6 +336,8 @@ func (c *Engine) observeTargets(ctx context.Context, in plan.Input) plan.Report 
 		}
 	}
 	slices.Sort(report.Issues)
+	// A frozen declaration can be rejected both at intake and at plan time.
+	report.Issues = slices.Compact(report.Issues)
 	for n, step := range report.Steps {
 		if !dependencies(step, report) && step.Reason == "" {
 			report.Steps[n].Reason = "waiting for verified entrance " + step.DependsOn

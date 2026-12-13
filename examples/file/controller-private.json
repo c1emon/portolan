@@ -15,8 +15,8 @@
       "sea-gateway": {"source":"sea","gateway":"gateway/public"}
     },
     "bindings":[
-      {"source":"infra-file","entrance":"edge","defaultBackend":"docker-traefik","allowedBackends":["docker-traefik","sea-gateway"],"defaultPolicy":"sea-edge","allowedPolicies":["sea-edge"]},
-      {"source":"sea","gateway":"gateway/public","listener":"app-https","entrance":"edge","defaultBackend":"sea-gateway","allowedBackends":["sea-gateway"],"defaultPolicy":"sea-edge","allowedPolicies":["sea-edge"]}
+      {"source":"infra-file","allowedDomains":["wiki.example.com","blog.example.com"],"entrance":"edge","defaultBackend":"docker-traefik","allowedBackends":["docker-traefik","sea-gateway"],"defaultPolicy":"sea-edge","allowedPolicies":["sea-edge"]},
+      {"source":"sea","gateway":"gateway/public","listener":"app-https","allowedDomains":["blog.example.com"],"entrance":"edge","defaultBackend":"sea-gateway","allowedBackends":["sea-gateway"],"defaultPolicy":"sea-edge","allowedPolicies":["sea-edge"]}
     ]
   },
   "connections": {

@@ -149,16 +149,20 @@ func (c *Engine) configure(ctx context.Context, f plan.Platform, ad map[string]p
 	next.Sources = maps.Clone(next.Sources)
 	for id, source := range next.Sources {
 		updated := accepted(f, source, source.Snapshot)
-		// Revalidation cannot turn a previously rejected declaration into an
-		// active claimant without an accepted source update.
-		updated.Active = slices.DeleteFunc(updated.Active, func(d p.Declaration) bool {
-			if slices.ContainsFunc(source.Active, func(a p.Declaration) bool { return a.Ref == d.Ref }) {
-				return false
+		// The envelope did not change. Revalidate its records for diagnostics,
+		// but only a report can promote a new or replaced declaration.
+		prior := make(map[p.Ref]p.Declaration, len(source.Active))
+		for _, d := range source.Active {
+			prior[d.Ref] = d
+		}
+		for _, d := range updated.Active {
+			if old, ok := prior[d.Ref]; ok && reflect.DeepEqual(old, d) {
+				continue
 			}
 			updated.AwaitingReplay = true
 			updated.Issues = append(updated.Issues, fmt.Sprintf("%s %s %s: awaiting authorized snapshot replay", id, d.Object, d.Host))
-			return true
-		})
+		}
+		updated.Active = source.Active
 		if !reflect.DeepEqual(source, updated) {
 			next.Sources[id] = updated
 			changed = true
