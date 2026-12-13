@@ -1,0 +1,7 @@
+{
+ "source":"one-docker","provider":"docker","controller":"https://portolan.example.com",
+ "credentialRef":"PORTOLAN_DOCKER_TOKEN","database":"/data/docker.db","pollSeconds":60,
+ "docker":{"endpoint":"tcp://socket-proxy:2375",
+   "traefik":{"enabled":true,"entryPoints":["public"],"requireTLS":false},
+   "removal":{"mode":"grace","gracePeriod":"24h"}}
+}

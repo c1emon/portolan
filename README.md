@@ -1,6 +1,6 @@
 # Portolan
 
-Publish a service hostname to a Caddy TLS ingress, Cloudflare public DNS, or an RFC 2136 authoritative DNS zone from a Kubernetes HTTPRoute, a local YAML file, or a Nacos configuration item.
+Publish a service hostname to a Caddy TLS ingress, Cloudflare public DNS, or an RFC 2136 authoritative DNS zone from a Kubernetes HTTPRoute, a local YAML file, Docker container labels, or a Nacos configuration item.
 
 OxiDNS is deprecated and removed in this release. Old configurations fail at startup or are rejected on reload. [Upgrade and recovery](docs/publisher-contract.md#旧版本升级)
 
@@ -19,6 +19,8 @@ flowchart TD
     k["HTTPRoutes and Gateways"] --> a["Gateway API Agent"]
     f["Local YAML file"] --> b["File Agent"]
     n["Nacos configuration item"] --> c["Nacos Agent"]
+    d["Docker labels via read-only proxy"] --> da["Docker Agent"]
+    da --> ctl
     a --> ctl["Controller checks source permissions and ownership"]
     b --> ctl
     c --> ctl
@@ -66,6 +68,7 @@ To connect a live environment, choose a source guide. The Controller, Agents, an
 | Kubernetes Gateway API | [Sea deployment](examples/sea/README.md) covers RBAC, Gateway listener bindings, target setup, and credentials. |
 | Local YAML file | [File and Sea](examples/file/README.md) shows how to define a static backend, reference a Gateway from another source, and transfer hostname ownership. |
 | Nacos 3.x | [Nacos source](examples/nacos/README.md) covers configuration coordinates, read credentials, source permissions, and diagnostic logs. |
+| Docker Engine | [Docker source](examples/docker/README.md) covers explicit hostnames, Traefik HTTP rules, a separate File Agent for the ingress, and the default 24-hour removal grace period. |
 
 Upgrade the Agent, Controller and CLI together. Format 3 requires explicit collections, independent backend grants and a nonempty Gateway mapping. Back up state and follow the [migration procedure](docs/publisher-contract.md#协同升级与退役) before changing versions.
 

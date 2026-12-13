@@ -1,0 +1,4 @@
+{
+ "source":"one-file","provider":"file","controller":"https://portolan.example.com",
+ "credentialRef":"PORTOLAN_FILE_TOKEN","database":"/data/file.db","path":"/config/services.yaml"
+}

@@ -1,0 +1,93 @@
+{
+  "listen": "127.0.0.1:9080",
+  "database": "controller.db",
+  "adminCredential": "PORTOLAN_ADMIN_TOKEN",
+  "sourceCredentials": {
+    "one-file": "PORTOLAN_FILE_TOKEN",
+    "one-docker": "PORTOLAN_DOCKER_TOKEN"
+  },
+  "platform": {
+    "targets": {
+      "edge": {
+        "type": "caddy",
+        "port": 443
+      },
+      "public": {
+        "type": "cloudflare",
+        "zone": "example.com",
+        "defaults": {
+          "record": {
+            "mode": "cname",
+            "target": "ingress.example.net"
+          },
+          "ttl": 1,
+          "proxied": true
+        }
+      }
+    },
+    "policies": {
+      "sea-edge": {
+        "mode": "auto",
+        "targets": {
+          "edge": {},
+          "public": {
+            "proxied": false,
+            "dependsOn": "edge"
+          }
+        }
+      }
+    },
+    "backendSources": {
+      "docker-one": {
+        "source": "one-file"
+      }
+    },
+    "bindings": [
+      {
+        "source": "one-file",
+        "allowedDomains": [
+          "app.example.com",
+          "*.app.example.com"
+        ],
+        "entrance": "edge",
+        "defaultBackend": "docker-one",
+        "allowedBackends": [
+          "docker-one"
+        ],
+        "defaultPolicy": "sea-edge",
+        "allowedPolicies": [
+          "sea-edge"
+        ]
+      },
+      {
+        "source": "one-docker",
+        "allowedDomains": [
+          "app.example.com",
+          "*.app.example.com"
+        ],
+        "entrance": "edge",
+        "defaultBackend": "docker-one",
+        "allowedBackends": [
+          "docker-one"
+        ],
+        "defaultPolicy": "sea-edge",
+        "allowedPolicies": [
+          "sea-edge"
+        ]
+      }
+    ]
+  },
+  "connections": {
+    "edge": {
+      "url": "http://127.0.0.1:2019",
+      "server": "edge",
+      "identity": "sea-edge-server",
+      "listen": ":443",
+      "insert": 0
+    },
+    "public": {
+      "zoneID": "0123456789abcdef0123456789abcdef",
+      "credentialRef": "CF_DNS_TOKEN"
+    }
+  }
+}
