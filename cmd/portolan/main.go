@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"reflect"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 	"github.com/c1emon/portolan/internal/controller"
 	"github.com/c1emon/portolan/internal/publication"
 	"github.com/c1emon/portolan/internal/publisher"
+	"github.com/c1emon/portolan/internal/source/docker"
 	filesource "github.com/c1emon/portolan/internal/source/file"
 	"github.com/c1emon/portolan/internal/source/gatewayapi"
 	"github.com/c1emon/portolan/internal/store"
@@ -88,10 +90,28 @@ func prepareAgent(c config.Agent, db store.DB) (agentSource, error) {
 		return agentSource{}, e
 	}
 	rep := agent.Reporter{DB: db, HTTP: config.HTTP(), Token: token, URL: c.Controller}
+	if c.Provider != "docker" && db.DB != nil {
+		if exists, err := docker.HasCheckpoint(db); err != nil || exists {
+			return agentSource{}, errors.New("database reserved for stateful provider")
+		}
+	}
+	if c.Docker != nil && c.Provider != "docker" {
+		return agentSource{}, errors.New("docker settings require the docker provider")
+	}
 	if c.Provider != "nacos" && c.Nacos != nil {
 		return agentSource{}, errors.New("nacos settings require the nacos provider")
 	}
 	switch c.Provider {
+	case "docker":
+		reader, err := docker.New(c)
+		if err != nil {
+			return agentSource{}, err
+		}
+		base, err := docker.Open(rep, c.Source)
+		if err != nil {
+			return agentSource{}, err
+		}
+		return agentSource{docker: reader, reporter: rep, baseline: base}, nil
 	case "nacos":
 		return prepareNacos(c, rep)
 	case "file":
@@ -135,9 +155,12 @@ func prepareAgent(c config.Agent, db store.DB) (agentSource, error) {
 
 type snapshotReporter = func(context.Context, publication.Snapshot) (uint64, error)
 type agentSource struct {
-	nacos  *nacosSource
-	watch  func(context.Context, func(context.Context, publication.Snapshot) error, func(error)) error
-	report snapshotReporter
+	docker   *docker.Reader
+	reporter agent.Reporter
+	baseline docker.State
+	nacos    *nacosSource
+	watch    func(context.Context, func(context.Context, publication.Snapshot) error, func(error)) error
+	report   snapshotReporter
 }
 
 var errSourceReplaced = errors.New("source configuration replaced")
@@ -152,12 +175,17 @@ type watchingAgent struct {
 // Only this supervisor reports snapshots, so the two watchers never race source versions.
 func superviseAgent(ctx context.Context, initial config.Agent, readConfig func() (config.Agent, error), ticks <-chan time.Time, prepare func(config.Agent) (agentSource, error)) error {
 	type event struct {
-		sender   *watchingAgent
-		snapshot publication.Snapshot
-		attempt  pollAttempt
-		err      error
+		generation  uint64
+		observation docker.Observation
+		observedAt  time.Time
+		ack         chan struct{}
+		sender      *watchingAgent
+		snapshot    publication.Snapshot
+		attempt     pollAttempt
+		err         error
 	}
 	events := make(chan event)
+	var generation atomic.Uint64
 	diagnostics := &pollDiagnostics{}
 	start := func(cfg config.Agent) (*watchingAgent, error) {
 		source, err := prepare(cfg)
@@ -181,7 +209,18 @@ func superviseAgent(ctx context.Context, initial config.Agent, readConfig func()
 				}
 			}
 			var err error
-			if source.nacos != nil {
+			if source.docker != nil {
+				source.docker.Watch(sub, generation.Load, func(g uint64, o docker.Observation) {
+					ack := make(chan struct{})
+					if send(event{sender: w, generation: g, observation: o, observedAt: time.Now(), ack: ack}) != nil {
+						return
+					}
+					select {
+					case <-ack:
+					case <-sub.Done():
+					}
+				})
+			} else if source.nacos != nil {
 				err = source.nacos.watch(sub, diagnostics, func(s publication.Snapshot, a pollAttempt) error {
 					return send(event{sender: w, snapshot: s, attempt: a})
 				})
@@ -199,6 +238,7 @@ func superviseAgent(ctx context.Context, initial config.Agent, readConfig func()
 		return err
 	}
 	var candidate *watchingAgent
+	session := docker.Session{Base: active.source.baseline}
 	defer func() {
 		active.stop(nil)
 		if candidate != nil {
@@ -225,11 +265,74 @@ func superviseAgent(ctx context.Context, initial config.Agent, readConfig func()
 				log.Print("source and database changes require restart")
 				continue
 			}
+			if (next.Provider == "docker") != (active.config.Provider == "docker") {
+				log.Print("docker requires an independent source and database")
+				continue
+			}
 			candidate, err = start(next)
 			if err != nil {
 				log.Print(err)
+			} else if active.source.docker != nil && session.Base.Engine == "" {
+				// No observation has ever been committed. A bad initial
+				// endpoint must not prevent fixing it by reloading.
+				active.stop(errSourceReplaced)
+				active, candidate = candidate, nil
 			}
 		case message := <-events:
+			if message.sender != active && message.sender != candidate {
+				continue
+			}
+			if reader := message.sender.source.docker; reader != nil {
+				switching := message.sender == candidate
+				if switching {
+					// Serialize one timeout-bounded rescan if the baseline changed.
+					// Requeueing behind a busy active watcher can starve handoff.
+					if message.generation != generation.Load() {
+						message.observation = reader.Scan(ctx)
+						message.observedAt = time.Now()
+					} else if message.observation.Err == nil && !reader.ConfirmEngine(ctx, message.observation.Engine) {
+						log.Printf("docker %s: %v", initial.Source, docker.ErrEngine)
+						close(message.ack)
+						continue
+					}
+					next, err := readConfig()
+					if err != nil || !reflect.DeepEqual(next, candidate.config) {
+						candidate.stop(errSourceReplaced)
+						candidate = nil
+						continue
+					}
+				}
+				before := session.Base
+				// Queue time behind a candidate decision is not observed absence.
+				issues, err := session.Commit(ctx, reader, message.sender.source.reporter, message.observation, message.observedAt, switching)
+				for _, issue := range issues {
+					log.Printf("docker %s: %s", initial.Source, issue)
+				}
+				if errors.Is(err, docker.ErrState) {
+					return err
+				}
+				if err != nil {
+					log.Printf("docker %s: %v", initial.Source, err)
+				}
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if message.observation.Err != nil || errors.Is(err, docker.ErrEngine) || errors.Is(err, docker.ErrIdentity) {
+					close(message.ack)
+					continue
+				}
+				// Attempt versions can advance even when the active state did not.
+				if candidate != nil && !reflect.DeepEqual(before, session.Base) {
+					generation.Add(1)
+				}
+				if switching && !errors.Is(err, agent.ErrNotAccepted) {
+					active.stop(errSourceReplaced)
+					active = candidate
+					candidate = nil
+				}
+				close(message.ack)
+				continue
+			}
 			if message.err != nil {
 				if message.sender == active {
 					return message.err
