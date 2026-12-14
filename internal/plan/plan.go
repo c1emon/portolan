@@ -40,7 +40,8 @@ func (i Item) Confirmation() string {
 }
 
 type Step struct {
-	Alternative bool `json:",omitempty"`
+	CNAMEChecks []string `json:"-"`
+	Alternative bool     `json:",omitempty"`
 	Item
 	Action, Reason, MemberID string
 	Seen                     pub.View

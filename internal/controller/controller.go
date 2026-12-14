@@ -310,37 +310,37 @@ func (c *Engine) observeTargets(ctx context.Context, in plan.Input) plan.Report 
 			c.health.Unlock()
 		}
 	}
-	for g, n := range names {
+	read := func(g string, n [2]string) {
 		if deferred[g] {
 			in.Errors[g] = "waiting for write permission"
-			continue
+			return
 		}
 		if cache, _ := ctx.Value(roundKey{}).(*round); cache != nil && cache.only != "" && cache.only != n[0] && !cache.entrances[n[0]] && !extra[g] {
 			in.Errors[g] = "awaiting observation"
-			continue
+			return
 		}
 		if c.busy[c.state.Scopes[n[0]]] {
 			in.Errors[g] = "operation in progress"
-			continue
+			return
 		}
 		a := c.adapters[n[0]]
 		if a == nil {
 			in.Errors[g] = "target unavailable"
-			continue
+			return
 		}
 		if cache, _ := ctx.Value(roundKey{}).(*round); cache != nil && cache.local {
 			o := cache.targets[n[0]]
 			if o == nil || o.err != nil || o.scope != c.state.Scopes[n[0]] || o.connection != keyFor(n[0], "", "", a).connection || cache.epochs[n[0]] != c.epoch[n[0]] {
 				in.Errors[g] = "awaiting current observation"
-				continue
+				return
 			}
 			v, ok := o.views[n[1]]
 			if !ok || o.errors[n[1]] != nil {
 				in.Errors[g] = "observation unavailable"
-				continue
+				return
 			}
 			in.Views[g] = v
-			continue
+			return
 		}
 		gate := c.health.gate(c.state.Scopes[n[0]])
 		gate.RLock()
@@ -352,17 +352,47 @@ func (c *Engine) observeTargets(ctx context.Context, in plan.Input) plan.Report 
 			if e != nil && c.platform.Targets[n[0]].Type == "rfc2136" {
 				in.Errors[g] += ": " + e.Error()
 			}
-			continue
+			return
 		}
 		v, e := o.get(n[1])
 		gate.RUnlock()
 		if e != nil {
 			in.Errors[g] = e.Error()
-			continue
+			return
 		}
 		in.Views[g] = v
 	}
+
+	for g, n := range names {
+		read(g, n)
+	}
 	report := plan.Build(in)
+	// Follow only paths needed by this worker. A remote value can reveal
+	// another managed hop, so expand until no new reads are requested.
+	if cache, _ := ctx.Value(roundKey{}).(*round); cache != nil && cache.only != "" && !cache.local {
+		for {
+			added := false
+			for _, step := range report.Steps {
+				if step.Target != cache.only {
+					continue
+				}
+				for _, g := range step.CNAMEChecks {
+					if extra[g] || names[g][0] == cache.only {
+						continue
+					}
+					extra[g] = true
+					delete(in.Errors, g)
+					read(g, names[g])
+					added = true
+				}
+			}
+			if !added {
+				break
+			}
+			report = plan.Build(in)
+		}
+	}
+
 	for source, state := range c.state.Sources {
 		report.Issues = append(report.Issues, state.Issues...)
 		for _, d := range state.Candidates {

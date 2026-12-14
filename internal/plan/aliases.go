@@ -48,10 +48,13 @@ func protectAliases(in Input, r *Report) {
 	for _, s := range r.Steps {
 		add(desired, s.Target, s.Host, s.Want)
 	}
+	managed := map[[2]string][]string{}
 	for _, i := range in.Inventory {
 		if i.Type != "CNAME" {
 			continue
 		}
+		key := [2]string{in.Platform.Targets[i.Target].DNSView(), i.Host}
+		managed[key] = append(managed[key], Group(i.Target, i.Host))
 		add(live, i.Target, i.Host, i.Confirmed)
 		if i.PendingWrite != nil {
 			add(live, i.Target, i.Host, i.PendingWrite.Before)
@@ -77,8 +80,24 @@ func protectAliases(in Input, r *Report) {
 		view := in.Platform.Targets[s.Target].DNSView()
 		if path := desired[view].path(s.Want.Data, s.Host, map[string]bool{}); path != "" {
 			s.Action, s.Reason = "conflict", "CNAME cycle "+s.Host+" -> "+path
-		} else if path := live[view].path(s.Want.Data, s.Host, map[string]bool{}); path != "" && s.Action != "none" {
-			s.Action, s.Reason = "wait", "possible CNAME cycle "+s.Host+" -> "+path
+		} else if s.Action == "none" {
+			continue
+		} else {
+			// Every managed hop reachable from the proposed destination must
+			// have a current observation, including hops discovered through drift.
+			seen := map[string]bool{}
+			path := live[view].path(s.Want.Data, s.Host, seen)
+			for h := range seen {
+				for _, g := range managed[[2]string{view, h}] {
+					s.CNAMEChecks = append(s.CNAMEChecks, g)
+					if v, ok := in.Views[g]; !ok || in.Errors[g] != "" || v.Pending || v.Conflict != "" {
+						s.Action, s.Reason = "wait", "CNAME path awaiting observation of "+g
+					}
+				}
+			}
+			if path != "" {
+				s.Action, s.Reason = "wait", "possible CNAME cycle "+s.Host+" -> "+path
+			}
 		}
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"fmt"
 	"reflect"
+	"strings"
 	"time"
 
 	"github.com/c1emon/portolan/internal/plan"
@@ -44,6 +45,10 @@ retry:
 	}
 	if generation != c.configRevision {
 		invalidate(ctx, s.Target, "")
+	}
+	for _, g := range s.CNAMEChecks {
+		target, host, _ := strings.Cut(g, "/")
+		invalidate(ctx, target, host)
 	}
 	// A retiring member may have a different entrance from its replacements.
 	for _, member := range planBefore.Steps {
