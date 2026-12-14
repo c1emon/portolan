@@ -142,6 +142,14 @@ func TestManagementCLI(t *testing.T) {
 	s := aliasDoc(t, 1, "")
 	l.accept(s)
 	l.run()
+	marker := l.ad["internal"].(*markerTarget)
+	marker.drop = true
+	s.Version++
+	s.Ready[0].CNAME = "next.example.org"
+	l.accept(s)
+	l.run()
+	call(server.URL, "apply", controller.Confirmation(l.step("internal", "CNAME")), "confirm-update", true)
+	marker.drop = false
 	s.Version++
 	s.Ready = nil
 	l.accept(s)

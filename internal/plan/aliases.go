@@ -75,7 +75,7 @@ func protectAliases(in Input, r *Report) {
 	}
 	for n := range r.Steps {
 		s := &r.Steps[n]
-		if s.Type != "CNAME" || s.Want == nil || s.Action == "conflict" || s.Action == "confirm-delete" {
+		if s.Type != "CNAME" || s.Want == nil || s.Action == "conflict" || s.IsSettlement() {
 			continue
 		}
 		view := in.Platform.Targets[s.Target].DNSView()
@@ -130,18 +130,32 @@ func (i Item) unknownAliasDelete() bool {
 
 // An administrator can attest termination only against an unambiguous
 // absence or the unchanged managed record. This never authorizes a write.
-func (i Item) canConfirmDeletion(v pub.View) bool {
-	if !i.unknownAliasDelete() || v.Pending || v.Conflict != "" {
-		return false
+func (i Item) settlement(v pub.View) string {
+	if i.Type != "CNAME" || i.Attempt == "" || i.Last.Status != pub.Unknown || v.Pending || v.Conflict != "" {
+		return ""
 	}
-	if len(v.Members) == 0 {
-		return true
+	if len(v.Members) == 0 && i.unknownAliasDelete() {
+		return "confirm-delete"
 	}
 	if len(v.Members) != 1 {
-		return false
+		return ""
 	}
 	m := v.Members[0]
-	return i.RemoteID != "" && m.ID == i.RemoteID && m.Proof == i.Proof && i.Confirmed != nil && m.Value == *i.Confirmed
+	if i.RemoteID == "" || m.ID != i.RemoteID || i.Proof == "" || m.Proof != i.Proof || i.Confirmed == nil || m.Value != *i.Confirmed {
+		return ""
+	}
+	if i.unknownAliasDelete() {
+		return "confirm-delete"
+	}
+	if i.Action == "update" && i.Want != nil && m.Value != *i.Want {
+		return "confirm-update"
+	}
+	return ""
+}
+
+// IsSettlement identifies manual, local-only acknowledgements.
+func (s Step) IsSettlement() bool {
+	return s.Action == "confirm-delete" || s.Action == "confirm-update"
 }
 
 // A new RFC 2136 slot must not bypass an unresolved sibling. Marker

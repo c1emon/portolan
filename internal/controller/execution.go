@@ -83,11 +83,14 @@ retry:
 
 func (c *Engine) execute(ctx context.Context, s plan.Step, r plan.Report) (pub.Result, error) {
 	k := s.Key()
-	if s.Action == "confirm-delete" && len(s.Seen.Members) == 1 {
-		// The previous operation ended without deleting the managed record.
+	if s.IsSettlement() && len(s.Seen.Members) == 1 {
+		// The previous operation ended without changing the managed record.
 		// Preserve ownership. A retry requires its own fresh authorization.
 		old := c.state.Inventory[k]
 		old.PendingWrite = nil
+		if s.Action == "confirm-update" {
+			old.Want = old.Confirmed
+		}
 		old.Action = ""
 		old.Last = pub.Result{Status: pub.Verified, ID: old.RemoteID}
 		old.Observed, old.ObservedAt = s.Seen, time.Now().UTC()
@@ -99,6 +102,9 @@ func (c *Engine) execute(ctx context.Context, s plan.Step, r plan.Report) (pub.R
 		c.outcome(s, pub.Result{Status: pub.Verified})
 		delete(c.state.Inventory, k)
 		return pub.Result{Status: pub.Verified}, c.save()
+	}
+	if s.IsSettlement() {
+		return pub.Result{Status: pub.Conflict, Reason: "missing managed record"}, nil
 	}
 	if c.platform.Targets[s.Target].Type == "rfc2136" {
 		return c.mutateDNS(ctx, s, r)

@@ -161,7 +161,7 @@ func (c *Engine) aliasChecks(ref plan.Reference, id string) []string {
 func (c *Engine) protectDependencies(r *plan.Report) {
 	for n := range r.Steps {
 		s := &r.Steps[n]
-		if s.Want == nil || s.Action == "conflict" || s.Action == "confirm-delete" {
+		if s.Want == nil || s.Action == "conflict" || s.IsSettlement() {
 			continue
 		}
 		for _, ref := range s.Refs {

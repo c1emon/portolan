@@ -235,6 +235,7 @@ func Build(in Input) Report {
 			}
 			s.PolicyDigest = fmt.Sprintf("%x", sha256.Sum256(raw))
 		}
+		settlement := in.Inventory[k].settlement(view)
 		switch {
 		case in.Errors[g] != "":
 			s.Action, s.Reason = "wait", in.Errors[g]
@@ -244,9 +245,9 @@ func Build(in Input) Report {
 			s.Action, s.Reason = "conflict", blocked[g]
 		case creating[g] != "" && creating[g] != k:
 			s.Action, s.Reason = "wait", "CNAME create awaiting ownership proof"
-		case in.Scopes[i.Target] != "" && in.Inventory[k].canConfirmDeletion(view):
-			s.Action, s.Mode, s.Scope = "confirm-delete", "manual", in.Scopes[i.Target]
-			s.Reason = "verify the previous CNAME deletion has terminated before settling its observed result"
+		case in.Scopes[i.Target] != "" && settlement != "":
+			s.Action, s.Mode, s.Scope = settlement, "manual", in.Scopes[i.Target]
+			s.Reason = "verify the previous CNAME write has terminated before settling its observed result"
 		case waitingGroups[g] != "":
 			s.Action, s.Reason = "wait", waitingGroups[g]
 		case view.Conflict != "":

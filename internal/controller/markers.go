@@ -60,7 +60,7 @@ func bindDNSRemovals(r *plan.Report) {
 			if old.Scope != "" {
 				verified = next.MemberID != "" && next.MemberID == next.Proof && next.Confirmed != nil && next.Confirmed.Data == next.Want.Data
 			}
-			if exclusive && (next.Action == "conflict" || next.Action == "adopt" || next.Action == "wait" && next.Reason != "awaiting removal of incompatible type") || !exclusive && !verified {
+			if exclusive && (next.IsSettlement() || next.Action == "conflict" || next.Action == "adopt" || next.Action == "wait" && next.Reason != "awaiting removal of incompatible type") || !exclusive && !verified {
 				step.Action = "wait"
 				step.Reason = "retain " + old.Type + " until replacement address is verified: " + next.Want.Data
 				break

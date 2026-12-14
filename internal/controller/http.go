@@ -59,7 +59,7 @@ func output(r plan.Report) Output {
 		if !dependencies(s, r) {
 			continue
 		}
-		if s.Action == "resolve-unowned" || s.Action == "confirm-delete" {
+		if s.Action == "resolve-unowned" || s.IsSettlement() {
 			key += "/" + s.Action
 		} else if s.Action == "adopt" && s.MemberID != "" && s.Want != nil {
 			key += "/adopt/" + s.MemberID
