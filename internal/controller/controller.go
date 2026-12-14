@@ -178,7 +178,9 @@ func (s State) checkRetiredTargets() error {
 }
 func (c *Engine) save() error {
 	if c.storageErr == nil {
-		c.state.reconcileOwners()
+		if c.state.reconcileOwnership(c.platform) {
+			c.inputs++
+		}
 		c.revision++
 		c.storageErr = c.db.Save("controller", c.state)
 	}

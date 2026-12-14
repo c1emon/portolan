@@ -198,7 +198,7 @@ func (c *Engine) configure(ctx context.Context, f plan.Platform, ad map[string]p
 	}
 	next.Owners = maps.Clone(next.Owners)
 	next.Provisional = maps.Clone(next.Provisional)
-	next.reconcileOwners()
+	next.reconcileOwnership(f)
 	changed = changed || !reflect.DeepEqual(next.Sources, c.state.Sources) || !reflect.DeepEqual(next.Grants, c.state.Grants) || !reflect.DeepEqual(next.Inventory, c.state.Inventory) || !maps.Equal(next.Owners, c.state.Owners) || !maps.Equal(next.Provisional, c.state.Provisional)
 	if changed {
 		if c.storageErr = c.db.Save("controller", next); c.storageErr != nil {

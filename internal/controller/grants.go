@@ -254,7 +254,7 @@ func (c *Engine) commit(next State, f plan.Platform) error {
 	next = evolve(next, f)
 	next.Owners = maps.Clone(next.Owners)
 	next.Provisional = maps.Clone(next.Provisional)
-	next.reconcileOwners()
+	next.reconcileOwnership(f)
 	c.storageErr = c.db.Save("controller", next)
 	if c.storageErr == nil {
 		c.state = next
@@ -264,9 +264,21 @@ func (c *Engine) commit(next State, f plan.Platform) error {
 	return c.storageErr
 }
 
+// Releasing an owner can make a direct service visible to inherited
+// aliases. Recheck their backend grants before persisting the receipt.
+func (s *State) reconcileOwnership(f plan.Platform) bool {
+	if !s.reconcileOwners() {
+		return false
+	}
+	*s = evolve(*s, f)
+	s.reconcileOwners()
+	return true
+}
+
 // Called in the same transaction as intent, receipt or reference release.
 // Explicit transfers are durable even without any remaining inventory.
-func (s *State) reconcileOwners() {
+func (s *State) reconcileOwners() bool {
+	released := false
 	held := map[string]bool{}
 	for _, item := range s.Inventory {
 		if item.Confirmed == nil && item.RemoteID == "" && item.PendingWrite == nil && (item.Last.Status == pub.Rejected || item.Last.Status == pub.Conflict) {
@@ -294,8 +306,10 @@ func (s *State) reconcileOwners() {
 	}
 	for entry := range s.Owners {
 		if !held[entry] && s.PreviousOwners[entry] == "" {
+			released = true
 			delete(s.Owners, entry)
 			delete(s.Provisional, entry)
 		}
 	}
+	return released
 }
