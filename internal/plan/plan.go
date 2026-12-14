@@ -87,6 +87,9 @@ func (r Reference) Entrance(host string) string {
 
 func disagreement(a, b Intent) string {
 	var fields []string
+	if len(a.Refs) > 0 && len(b.Refs) > 0 && (a.Refs[0].RequireBackend != b.Refs[0].RequireBackend || a.Refs[0].InheritRoute != b.Refs[0].InheritRoute) {
+		fields = append(fields, "different CNAME prerequisites")
+	}
 	if a.Mode != b.Mode {
 		fields = append(fields, fmt.Sprintf("mode %s / %s", a.Mode, b.Mode))
 	}
@@ -161,8 +164,15 @@ func Build(in Input) Report {
 	}
 	// A CNAME migration is authorized at name scope before the first delete.
 	known := map[string]bool{}
+	creating := map[string]string{}
 	for _, i := range in.Inventory {
 		g := Group(i.Target, i.Host)
+		if i.Type == "CNAME" && i.pendingCreate() {
+			creating[g] = i.Key()
+		}
+		if i.unsettledAlias(in.Views[g]) {
+			waitingGroups[g] = "CNAME mutation awaiting terminal observation"
+		}
 		if i.RemoteID != "" {
 			known[g+"/"+i.RemoteID] = true
 		}
@@ -229,6 +239,8 @@ func Build(in Input) Report {
 			s.Action, s.Reason = "wait", "missing observation"
 		case blocked[g] != "":
 			s.Action, s.Reason = "conflict", blocked[g]
+		case creating[g] != "" && creating[g] != k:
+			s.Action, s.Reason = "wait", "CNAME create awaiting ownership proof"
 		case waitingGroups[g] != "":
 			s.Action, s.Reason = "wait", waitingGroups[g]
 		case view.Conflict != "":
@@ -238,6 +250,7 @@ func Build(in Input) Report {
 		default:
 			classify(&s, known, g)
 		}
+
 		if previous := in.Inventory[k]; previous.pendingCreate() && previous.Last.Status == pub.Written && (s.Action == "create" || s.Action == "adopt" || s.Action == "forget") {
 			s.Action = "wait"
 			s.Reason = "accepted create awaiting readback"
@@ -277,6 +290,7 @@ func Build(in Input) Report {
 	}
 	protectMarkers(&report, in.Platform)
 	planTTL(&report, in.Platform)
+	protectAliases(in, &report)
 	slices.Sort(report.Issues)
 	return report
 }
@@ -448,7 +462,7 @@ func authorize(in Input, report *Report) authorization {
 
 		pending := in.PendingBackends[association]
 		var intents []Intent
-		if pending == "" {
+		if pending == "" || c.InheritRoute {
 			intents, e = in.Platform.ResolveTargets(c, name, func(target string, err error) {
 				// Missing intents for an invalid DNS owner are not withdrawals.
 				// Hold all records for that owner, including other references.
@@ -478,6 +492,16 @@ func authorize(in Input, report *Report) authorization {
 		}
 		if pending != "" {
 			hold(c, pending, true)
+			if c.InheritRoute {
+				// Keep admitted prerequisites visible to shared names even before a
+				// route is available. No placeholder forwarding address is published.
+				for _, i := range intents {
+					waitingGroups[Group(i.Target, i.Host)] = pending
+					if i.Type == "CNAME" {
+						resolved = append(resolved, resolvedClaim{entry: entry, intents: []Intent{i}})
+					}
+				}
+			}
 			continue
 		}
 		resolved = append(resolved, resolvedClaim{entry: entry, intents: intents})

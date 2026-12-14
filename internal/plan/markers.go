@@ -141,7 +141,7 @@ func checkMarkers(v pub.View, keys []string, inventory map[string]Item) (map[str
 				before = before && current.TTL != q.After.TTL
 			}
 		}
-		if i.pendingCreate() && !exists && !after {
+		if i.pendingCreate() && !exists && !after || i.Type == "CNAME" && !after && before && (i.Last.Status == pub.Unknown || i.Last.Status == pub.Written) {
 			// A preimage is not a terminal receipt. Keep the original request.
 			continue
 		}

@@ -1,0 +1,134 @@
+package plan
+
+import (
+	"strings"
+
+	pub "github.com/c1emon/portolan/internal/publisher"
+)
+
+func (t Target) DNSView() string {
+	if t.Type == "cloudflare" {
+		return "cloudflare"
+	}
+	return t.Type + "/" + t.View
+}
+
+type edges map[string][]string
+
+func (g edges) path(from, to string, seen map[string]bool) string {
+	if from == to {
+		return to
+	}
+	if seen[from] {
+		return ""
+	}
+	seen[from] = true
+	for _, next := range g[from] {
+		if tail := g.path(next, to, seen); tail != "" {
+			return from + " -> " + tail
+		}
+	}
+	return ""
+}
+
+// Final intent and possible live edges must be checked separately. A move
+// away from a live edge can unblock its reverse on the next observation.
+func protectAliases(in Input, r *Report) {
+	desired, live := map[string]edges{}, map[string]edges{}
+	add := func(graph map[string]edges, id, h string, v *pub.Value) {
+		if v == nil || v.Type != "CNAME" {
+			return
+		}
+		view := in.Platform.Targets[id].DNSView()
+		if graph[view] == nil {
+			graph[view] = edges{}
+		}
+		graph[view][h] = append(graph[view][h], v.Data)
+	}
+	for _, s := range r.Steps {
+		add(desired, s.Target, s.Host, s.Want)
+	}
+	for _, i := range in.Inventory {
+		if i.Type != "CNAME" {
+			continue
+		}
+		add(live, i.Target, i.Host, i.Confirmed)
+		if i.PendingWrite != nil {
+			add(live, i.Target, i.Host, i.PendingWrite.Before)
+			add(live, i.Target, i.Host, i.PendingWrite.After)
+		}
+		if i.Last.Status == pub.Unknown || i.Last.Status == pub.Written {
+			add(live, i.Target, i.Host, i.Want)
+			for _, m := range i.Observed.Members {
+				add(live, i.Target, i.Host, &m.Value)
+			}
+		}
+		for _, m := range in.Views[Group(i.Target, i.Host)].Members {
+			if i.RemoteID != "" && i.RemoteID == m.ID || i.Proof != "" && i.Proof == m.Proof {
+				add(live, i.Target, i.Host, &m.Value)
+			}
+		}
+	}
+	for n := range r.Steps {
+		s := &r.Steps[n]
+		if s.Type != "CNAME" || s.Want == nil || s.Action == "conflict" {
+			continue
+		}
+		view := in.Platform.Targets[s.Target].DNSView()
+		if path := desired[view].path(s.Want.Data, s.Host, map[string]bool{}); path != "" {
+			s.Action, s.Reason = "conflict", "CNAME cycle "+s.Host+" -> "+path
+		} else if path := live[view].path(s.Want.Data, s.Host, map[string]bool{}); path != "" && s.Action != "none" {
+			s.Action, s.Reason = "wait", "possible CNAME cycle "+s.Host+" -> "+path
+		}
+	}
+}
+
+// DirectDNS selects a single authoritative target before considering its
+// availability. An unavailable child zone cannot fall back to its parent.
+func (f Platform) DirectDNS(id, host string) string {
+	t := f.Targets[id]
+	best, selected := -1, ""
+	for other, c := range f.Targets {
+		if c.Type == "caddy" || c.DNSView() != t.DNSView() || host != c.Zone && !strings.HasSuffix(host, "."+c.Zone) {
+			continue
+		}
+		if c.Zone == t.Zone && other != id {
+			continue
+		}
+		if len(c.Zone) > best {
+			best, selected = len(c.Zone), other
+		} else if len(c.Zone) == best {
+			selected = ""
+		}
+	}
+	return selected
+}
+
+// A new RFC 2136 slot must not bypass an unresolved sibling. Marker
+// recovery has already consumed any verified after-image before this check.
+func (i Item) unsettledAlias(v pub.View) bool {
+	if i.Type != "CNAME" || i.Action == "" || i.Last.Status != pub.Unknown && i.Last.Status != pub.Written {
+		return false
+	}
+	if i.Action == "create" {
+		// Leave the original slot available for unowned resolution. Hold other
+		// intents separately until this attempt's identity has been observed.
+		return false
+	}
+	if i.PendingWrite != nil {
+		return true
+	}
+	if i.Action == "delete" {
+		// An empty pending view already classifies as verify, never forget.
+		return len(v.Members) != 0
+	}
+	if v.Pending {
+		return true
+	}
+	for _, m := range v.Members {
+		if i.Want != nil && m.Value == *i.Want && m.ID == i.RemoteID {
+			return false
+		}
+	}
+	return true
+}
