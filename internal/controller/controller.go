@@ -543,6 +543,16 @@ func (c *Engine) Transfer(ctx context.Context, entry, from, to string) error {
 	// Transfer cleanup authority for previously selected targets too. The
 	// destination can withdraw before its first reconcile or after restart.
 	replaceRefs := func(item plan.Item) plan.Item {
+		// Preserve replacement obligations even when the recipient uses a
+		// backend policy. evolve will drop them if it keeps the same entrance.
+		if item.Type == "SNI" {
+			transferGuard := slices.ContainsFunc(item.Replacements, func(r plan.Reference) bool { return r.Entrance(item.Host) == entry }) ||
+				slices.ContainsFunc(item.Refs, func(r plan.Reference) bool { return r.Entrance(item.Host) == entry && r.InheritRoute })
+			if transferGuard {
+				item.Replacements = slices.DeleteFunc(slices.Clone(item.Replacements), func(r plan.Reference) bool { return r.Entrance(item.Host) == entry })
+				item.Replacements = append(item.Replacements, replacement...)
+			}
+		}
 		var keep []plan.Reference
 		for _, ref := range item.Refs {
 			if ref.Entrance(item.Host) != entry {

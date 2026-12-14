@@ -316,3 +316,37 @@ func TestAliasRetiredBackendDenied(t *testing.T) {
 		t.Fatal("forbidden backend repointed to retired policy deleted original service")
 	}
 }
+func TestAliasTransferRetainsSNI(t *testing.T) {
+	l := aliasLab(t)
+	f := &l.cfg.Platform
+	f.Policies["dnsonly"] = plan.Policy{Mode: "auto", Targets: map[string]plan.Options{"public": {Record: &plan.Record{Mode: "cname", Target: "changed.example.net"}}}}
+	b := f.Bindings[1]
+	b.Source = "new"
+	b.AllowedPolicies = append(b.AllowedPolicies, "dnsonly")
+	f.Bindings = append(f.Bindings, b)
+	l.configure()
+	l.accept(service(1))
+	l.accept(seaAddress(1, "192.0.2.1", 0))
+	s := aliasDoc(t, 1, inheritFields)
+	l.accept(s)
+	l.run()
+	l.targets["public"].fail = true
+	s.Source = "new"
+	s.Ready[0].CNAME = ""
+	s.Ready[0].InheritRoute = false
+	s.Ready[0].RequireBackend = false
+	s.Ready[0].Policy = "dnsonly"
+	s.Ready[0].Backend = "vip"
+	l.accept(s)
+	if err := l.engine.Transfer(l.ctx, "edge/"+aliasHost, "nacos", "new"); err != nil {
+		t.Fatal(err)
+	}
+	l.restart()
+	l.run()
+	if l.targets["public"].records[aliasHost][0].Data != host {
+		t.Fatal("expected unchanged DNS")
+	}
+	if len(l.targets["edge"].records[aliasHost]) == 0 {
+		t.Error("old SNI deleted despite failed DNS replacement")
+	}
+}
