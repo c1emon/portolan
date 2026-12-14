@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/c1emon/portolan/internal/controller"
 	"github.com/c1emon/portolan/internal/plan"
@@ -110,4 +111,30 @@ func TestAliasUnknownDeleteEmptyRead(t *testing.T) {
 	if len(remote.records["other.example.net"]) > 0 && len(l.targets["public"].records[aliasHost]) > 0 {
 		t.Error("created cycle")
 	}
+}
+
+func TestAliasSharedEntranceBackground(t *testing.T) {
+	l := aliasLab(t)
+	l.accept(service(1))
+	l.accept(seaAddress(1, "192.0.2.1", 0))
+	l.accept(aliasDoc(t, 1, inheritFields))
+	api := controller.API{Engine: l.engine, Wake: make(chan struct{}, 1)}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- api.Reconcile(ctx, 50*time.Millisecond, nil) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != context.Canceled {
+			t.Error(err)
+		}
+	}()
+	eventually(t, func() bool {
+		st := stateOf(t, l)
+		for _, id := range []string{"public", "internal"} {
+			if st.Inventory[plan.Group(id, aliasHost)+"/CNAME/0"].Confirmed == nil {
+				return false
+			}
+		}
+		return true
+	})
 }

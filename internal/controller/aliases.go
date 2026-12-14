@@ -204,6 +204,21 @@ func (c *Engine) extraReads(only string, in plan.Input) map[string]bool {
 	if only == "" {
 		return extra
 	}
+	// Verifying a shared SNI requires every view attached to that route,
+	// even when this worker is publishing only one of those views.
+	routes := map[string]bool{}
+	for _, cl := range in.Claims {
+		if !cl.InheritRoute {
+			continue
+		}
+		name, err := c.platform.Select(cl)
+		if err != nil {
+			continue
+		}
+		if dep := c.platform.Policies[name].Targets[only].DependsOn; dep != "" {
+			routes[plan.Group(dep, cl.Host)] = true
+		}
+	}
 	for _, cl := range in.Claims {
 		if cl.CNAME == "" {
 			continue
@@ -228,6 +243,13 @@ func (c *Engine) extraReads(only string, in plan.Input) map[string]bool {
 							extra[plan.Group(old.Target, cl.Host)] = true
 						}
 					}
+				}
+			}
+		}
+		if cl.InheritRoute {
+			for id := range pol.Targets {
+				if routes[plan.Group(id, cl.Host)] {
+					c.addDirectReads(extra, cl, name, id)
 				}
 			}
 		}
