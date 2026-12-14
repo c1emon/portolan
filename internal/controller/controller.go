@@ -18,6 +18,7 @@ import (
 )
 
 type Source struct {
+	Candidates     []p.Declaration `json:",omitempty"`
 	AwaitingReplay bool
 	Snapshot       p.Snapshot
 	Active         []p.Declaration
@@ -69,11 +70,30 @@ func Open(db store.DB) (*Engine, error) {
 	if err := c.state.checkRetiredTargets(); err != nil {
 		return nil, err
 	}
-	if c.state.Format != p.IndependentFormat && (len(c.state.Sources)+len(c.state.Inventory)+len(c.state.Owners)+len(c.state.Migrations) > 0 || c.state.Format != 0) {
+	if c.state.Format != p.AliasDiskFormat && c.state.Format != p.IndependentFormat && (len(c.state.Sources)+len(c.state.Inventory)+len(c.state.Owners)+len(c.state.Migrations) > 0 || c.state.Format != 0) {
 		return nil, fmt.Errorf("incompatible controller database: missing publication authorization")
 	}
-	for _, src := range c.state.Sources {
+	if c.state.Format == p.AliasDiskFormat && len(c.state.Sources) == 0 {
+		return nil, fmt.Errorf("missing stored alias source history")
+	}
+	for id, src := range c.state.Sources {
+		if src.Snapshot.Source != id {
+			return nil, fmt.Errorf("stored source mismatch")
+		}
 		s := src.Snapshot
+		if s.HasAlias() && c.state.Format != p.AliasDiskFormat {
+			return nil, fmt.Errorf("missing alias format")
+		}
+		for _, d := range src.Candidates {
+			if !d.InheritRoute || !slices.ContainsFunc(s.Ready, func(v p.Declaration) bool { return reflect.DeepEqual(v, d) }) {
+				return nil, fmt.Errorf("invalid stored alias candidate")
+			}
+		}
+		for _, d := range src.Active {
+			if !d.ValidAlias() || d.CNAME != "" && (c.state.Format != p.AliasDiskFormat || d.Port != 0 || d.Addresses != nil || d.EntranceID != "" || d.Path != "") {
+				return nil, fmt.Errorf("invalid stored declaration")
+			}
+		}
 		if s.Ready == nil || s.Waiting == nil || s.Backends == nil || s.Validate() != nil {
 			return nil, fmt.Errorf("incompatible stored snapshot")
 		}
@@ -86,8 +106,20 @@ func Open(db store.DB) (*Engine, error) {
 			return nil, fmt.Errorf("incompatible inventory: missing references")
 		}
 		for _, r := range item.Refs {
+			if err := c.state.validateAliasRef(item, r); err != nil {
+				return nil, err
+			}
 			if r.Version == "" {
 				return nil, fmt.Errorf("incompatible inventory: unversioned reference")
+			}
+		}
+	}
+	for _, group := range c.state.Migrations {
+		for _, item := range group {
+			for _, r := range item.Refs {
+				if err := c.state.validateAliasRef(item, r); err != nil {
+					return nil, err
+				}
 			}
 		}
 	}
@@ -97,7 +129,9 @@ func Open(db store.DB) (*Engine, error) {
 	if c.state.Resolutions == nil {
 		c.state.Resolutions = map[string]string{}
 	}
-	c.state.Format = p.IndependentFormat
+	if c.state.Format == 0 {
+		c.state.Format = p.IndependentFormat
+	}
 	return c, nil
 }
 
@@ -180,6 +214,9 @@ func (c *Engine) accept(ctx context.Context, identity string, s p.Snapshot) erro
 
 	next := c.state
 	next.Sources = maps.Clone(next.Sources)
+	if s.HasAlias() {
+		next.Format = p.AliasDiskFormat
+	}
 	next.Sources[identity] = accepted(c.platform, old, s)
 	err := c.commit(next, c.platform)
 	if err == nil {
@@ -256,8 +293,10 @@ func (c *Engine) observeTargets(ctx context.Context, in plan.Input) plan.Report 
 	}
 	// Permission denial suppresses only automatic probes of this name.
 	// Explicit plans still require live observations for a new approval.
+	var extra map[string]bool
 	deferred := map[string]bool{}
 	if cache, _ := ctx.Value(roundKey{}).(*round); cache != nil && cache.automatic {
+		extra = c.extraReads(cache.only, in)
 		for _, item := range c.state.Inventory {
 			if item.Last.Recovery != pub.Permission || cache.only != "" && cache.only != item.Target {
 				continue
@@ -276,7 +315,7 @@ func (c *Engine) observeTargets(ctx context.Context, in plan.Input) plan.Report 
 			in.Errors[g] = "waiting for write permission"
 			continue
 		}
-		if cache, _ := ctx.Value(roundKey{}).(*round); cache != nil && cache.only != "" && cache.only != n[0] && !cache.entrances[n[0]] {
+		if cache, _ := ctx.Value(roundKey{}).(*round); cache != nil && cache.only != "" && cache.only != n[0] && !cache.entrances[n[0]] && !extra[g] {
 			in.Errors[g] = "awaiting observation"
 			continue
 		}
@@ -326,6 +365,9 @@ func (c *Engine) observeTargets(ctx context.Context, in plan.Input) plan.Report 
 	report := plan.Build(in)
 	for source, state := range c.state.Sources {
 		report.Issues = append(report.Issues, state.Issues...)
+		for _, d := range state.Candidates {
+			report.Issues = append(report.Issues, fmt.Sprintf("%s %s waiting for backend authorization of %s", source, d.Host, d.CNAME))
+		}
 		for _, backend := range state.Backends {
 			if backend.Reason != "" && backendAuthorized(c.platform, source, backend) {
 				report.Issues = append(report.Issues, fmt.Sprintf("%s backend %s: %s", source, backend.Name, backend.Reason))
@@ -353,6 +395,7 @@ func (c *Engine) observeTargets(ctx context.Context, in plan.Input) plan.Report 
 		}
 	}
 	c.recovery(&report)
+	c.protectDependencies(&report)
 	bindDNSRemovals(&report)
 	groupConfirmations(&report)
 	return report
@@ -438,6 +481,24 @@ func (c *Engine) Transfer(ctx context.Context, entry, from, to string) error {
 	replacement, err := c.transferReferences(entry, to, true)
 	if err != nil {
 		return err
+	}
+	if slices.ContainsFunc(replacement, func(ref plan.Reference) bool { return ref.RequireBackend }) {
+		rev := c.revision
+		r := c.calculate(newRound(ctx))
+		if rev != c.revision || !c.allowed(ctx) {
+			return fmt.Errorf("transfer state changed")
+		}
+		for _, ref := range replacement {
+			if ref.RequireBackend {
+				for id := range c.platform.Policies[ref.Policy].Targets {
+					for _, dep := range c.aliasChecks(ref, id) {
+						if _, ok := c.evidence(r, ref, dep); !ok {
+							return fmt.Errorf("destination dependency unavailable")
+						}
+					}
+				}
+			}
+		}
 	}
 	// Transfer cleanup authority for previously selected targets too. The
 	// destination can withdraw before its first reconcile or after restart.

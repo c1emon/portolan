@@ -51,6 +51,15 @@ retry:
 			invalidate(ctx, member.DependsOn, "")
 		}
 	}
+	for _, ref := range s.Refs {
+		if ref.RequireBackend || s.Type == "SNI" && ref.CNAME != "" && s.Want == nil {
+			for _, d := range planBefore.Steps {
+				if d.Host == ref.CNAME || d.Host == s.Host && d.Target != s.Target {
+					invalidate(ctx, d.Target, d.Host)
+				}
+			}
+		}
+	}
 	r := c.calculate(context.WithValue(ctx, freshKey{}, true))
 	if !c.allowed(ctx) {
 		return nil, pub.Result{Status: pub.Conflict, Reason: "authorization revoked"}

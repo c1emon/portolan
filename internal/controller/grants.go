@@ -39,6 +39,7 @@ func grantVersion(old Grant, facts ...any) Grant {
 }
 
 func evolve(next State, f plan.Platform) State {
+	next = resolveCandidates(next, f)
 	// Include other claimants at the same entrance and shared target.
 	// Removing a temporary conflict must not revive an older approval.
 	participants := map[string][]string{}
@@ -75,53 +76,65 @@ func evolve(next State, f plan.Platform) State {
 	rejected := map[string]map[string]bool{}
 	manual := map[string]string{}
 	view := Engine{state: next, platform: f}
-	for src, state := range next.Sources {
-		for _, d := range state.Active {
-			key := grantKey(src, d.Ref)
-			cl, resolveErr := view.resolvedClaim(src, d)
-			name, err := f.Select(cl)
-			pol := f.Policies[name]
-			targets := map[string]plan.Target{}
-			for id := range pol.Targets {
-				targets[id] = f.Targets[id]
-			}
-			ref := f.Reference(cl, name)
-			pending := waiting(state.Snapshot, d) || resolveErr != nil || err != nil
-			entry := plan.Logical(cl)
-			shared := map[string][]string{}
-			for id := range targets {
-				shared[id] = participants["target/"+plan.Group(id, d.Host)]
-			}
-			// Keep the legacy digest for allowed domains. Denial must
-			// invalidate a confirmation even if the backend was already pending.
-			phase := "active"
-			if err == plan.ErrDomainDenied {
-				phase = "domain-denied"
-			}
-			g := grantVersion(prior[key], phase, ref, pol, targets, cl.Addresses, cl.Port, pending, next.PreviousOwners[entry], participants[entry], shared)
-			g.Entry = entry
-			intents, invalid := f.ResolveTargets(cl, name, func(id string, _ error) {
-				if rejected[key] == nil {
-					rejected[key] = map[string]bool{}
+	// Issue service grants first. A dependent grant carries the direct
+	// service nonce, so even an unobserved A -> B -> A invalidates approval.
+	for _, dependent := range []bool{false, true} {
+		for src, state := range next.Sources {
+			for _, d := range state.Active {
+				if d.RequireBackend != dependent {
+					continue
 				}
-				rejected[key][id] = true
-			})
-			if (!pending || pol.Retired) && invalid == nil && (pol.Retired || len(intents) > 0) {
-				updates[key] = ref
+				key := grantKey(src, d.Ref)
+				cl, resolveErr := view.resolvedClaim(src, d)
+				name, err := f.Select(cl)
+				pol := f.Policies[name]
+				targets := map[string]plan.Target{}
+				for id := range pol.Targets {
+					targets[id] = f.Targets[id]
+				}
+				ref := f.Reference(cl, name)
+				pending := waiting(state.Snapshot, d) || resolveErr != nil || err != nil
+				entry := plan.Logical(cl)
+				shared := map[string][]string{}
+				for id := range targets {
+					shared[id] = participants["target/"+plan.Group(id, d.Host)]
+				}
+				// Keep the legacy digest for allowed domains. Denial must
+				// invalidate a confirmation even if the backend was already pending.
+				phase := "active"
+				if err == plan.ErrDomainDenied {
+					phase = "domain-denied"
+				}
+				if dependent {
+					if target, ok := view.direct(cl.EntranceID, d.CNAME); ok {
+						phase += "/" + grants[grantKey(target.Source, target.Ref)].Version
+					}
+				}
+				g := grantVersion(prior[key], phase, ref, pol, targets, cl.Addresses, cl.Port, pending, next.PreviousOwners[entry], participants[entry], shared)
+				g.Entry = entry
+				intents, invalid := f.ResolveTargets(cl, name, func(id string, _ error) {
+					if rejected[key] == nil {
+						rejected[key] = map[string]bool{}
+					}
+					rejected[key][id] = true
+				})
+				if (!pending || pol.Retired) && invalid == nil && (pol.Retired || len(intents) > 0) {
+					updates[key] = ref
+				}
+				if err == nil && pol.Mode == "manual" {
+					manual[key] = name
+				}
+				g.Active = err == nil && !pol.Retired
+				if err == nil {
+					g.Policy = name
+				} else if err == plan.ErrDomainDenied && next.Owners[entry] == src {
+					// A new default cannot supersede the frozen policy. Inventory
+					// independently holds ownership through verified retirement,
+					// including for older databases without a saved policy name.
+					g.Active = prior[key].Active && g.Policy != "" && !f.Policies[g.Policy].Retired
+				}
+				grants[key] = g
 			}
-			if err == nil && pol.Mode == "manual" {
-				manual[key] = name
-			}
-			g.Active = err == nil && !pol.Retired
-			if err == nil {
-				g.Policy = name
-			} else if err == plan.ErrDomainDenied && next.Owners[entry] == src {
-				// A new default cannot supersede the frozen policy. Inventory
-				// independently holds ownership through verified retirement,
-				// including for older databases without a saved policy name.
-				g.Active = prior[key].Active && g.Policy != "" && !f.Policies[g.Policy].Retired
-			}
-			grants[key] = g
 		}
 	}
 	next.Inventory = maps.Clone(next.Inventory)

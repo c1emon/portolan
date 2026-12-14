@@ -2,6 +2,7 @@ package controller
 
 import (
 	"fmt"
+	"reflect"
 	"slices"
 
 	"github.com/c1emon/portolan/internal/plan"
@@ -18,6 +19,11 @@ func accepted(f plan.Platform, old Source, s p.Snapshot) Source {
 		cl := plan.Claim{Source: s.Source, Declaration: d}
 		if _, err := f.Select(cl); err != nil {
 			next.Issues = append(next.Issues, fmt.Sprintf("%s %s %s: %v", s.Source, d.Object, d.Host, err))
+			rejected[d.Ref] = true
+			continue
+		}
+		if d.InheritRoute && !slices.ContainsFunc(old.Active, func(v p.Declaration) bool { return reflect.DeepEqual(d, v) }) {
+			next.Candidates = append(next.Candidates, d)
 			rejected[d.Ref] = true
 			continue
 		}
@@ -66,6 +72,12 @@ func (c *Engine) resolvedClaim(source string, d p.Declaration) (plan.Claim, erro
 		return cl, plan.ErrDomainDenied
 	}
 
+	if d.InheritRoute {
+		return c.inherited(cl, b)
+	}
+	if d.CNAME != "" {
+		return cl, nil
+	}
 	name, err := b.SelectBackend(d.Backend)
 	if err != nil {
 		return cl, err
