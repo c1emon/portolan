@@ -138,3 +138,88 @@ func TestAliasSharedEntranceBackground(t *testing.T) {
 		return true
 	})
 }
+func TestAliasSharedExitRetainsSNI(t *testing.T) {
+	l := aliasLab(t)
+	f := &l.cfg.Platform
+	b := f.Bindings[1]
+	b.Entrance = "second"
+	b.Source = "second-file"
+	f.Bindings = append(f.Bindings, b)
+	b = f.Bindings[2]
+	b.Entrance = "second"
+	b.Source = "second-nacos"
+	f.Bindings = append(f.Bindings, b)
+	l.configure()
+	l.accept(service(1))
+	srv := service(1)
+	srv.Source = "second-file"
+	l.accept(srv)
+	l.accept(seaAddress(1, "192.0.2.1", 0))
+	s := aliasDoc(t, 1, inheritFields)
+	l.accept(s)
+	other := aliasDoc(t, 1, inheritFields)
+	other.Source = "second-nacos"
+	l.accept(other)
+	l.run()
+	refs := func() int { return len(stateOf(t, l).Inventory["edge/"+aliasHost+"/SNI/0"].Refs) }
+	if refs() != 2 {
+		t.Fatal("need shared SNI", refs())
+	}
+	s = aliasDoc(t, 2, "")
+	s.Ready[0].CNAME = "new.example.net"
+	l.accept(s)
+	if refs() != 1 {
+		t.Fatal("expected remaining reference")
+	}
+	l.ad["internal"].(*markerTarget).occupied = true
+	other.Version++
+	other.Ready = nil
+	l.accept(other)
+	l.restart()
+	l.run()
+	if l.targets["internal"].records[aliasHost][0].Data != host {
+		t.Fatal("need failed replacement")
+	}
+	if len(l.targets["edge"].records[aliasHost]) == 0 {
+		t.Error("old SNI deleted despite failed DNS replacement")
+	}
+	l.ad["internal"].(*markerTarget).occupied = false
+	l.restart()
+	l.run()
+	if len(l.targets["edge"].records[aliasHost]) != 0 {
+		t.Fatal("SNI not released after DNS recovery")
+	}
+}
+
+func TestAliasReturnBackendRetainsSNI(t *testing.T) {
+	l := aliasLab(t)
+	f := &l.cfg.Platform
+	f.Policies["dnsonly"] = plan.Policy{Mode: "auto", Targets: map[string]plan.Options{"public": {Record: &plan.Record{Mode: "cname", Target: "changed.example.net"}}}}
+	b := &f.Bindings[2]
+	b.DefaultBackend = "vip"
+	b.AllowedPolicies = append(b.AllowedPolicies, "dnsonly")
+	l.configure()
+	l.accept(service(1))
+	l.accept(seaAddress(1, "192.0.2.1", 0))
+	s := aliasDoc(t, 1, inheritFields)
+	l.accept(s)
+	l.run()
+	l.targets["public"].fail = true
+	s.Version++
+	s.Ready[0].CNAME = ""
+	s.Ready[0].InheritRoute = false
+	s.Ready[0].RequireBackend = false
+	s.Ready[0].Policy = "dnsonly"
+	l.accept(s)
+	l.run()
+	if len(l.targets["edge"].records[aliasHost]) == 0 {
+		t.Error("old SNI deleted despite failed DNS replacement")
+	}
+	s.Version++
+	s.Ready = nil
+	l.accept(s)
+	l.run()
+	if len(l.targets["edge"].records[aliasHost]) != 0 {
+		t.Fatal("SNI retained after explicit exit")
+	}
+}

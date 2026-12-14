@@ -102,6 +102,16 @@ func Open(db store.DB) (*Engine, error) {
 		return nil, fmt.Errorf("incompatible inventory: missing authorization")
 	}
 	for _, item := range c.state.Inventory {
+		if len(item.Replacements) > 0 {
+			if item.Type != "SNI" || c.state.Format != p.AliasDiskFormat {
+				return nil, fmt.Errorf("invalid stored SNI replacement")
+			}
+			for _, ref := range item.Replacements {
+				if ref.Version == "" || c.state.validateAliasRef(item, ref) != nil {
+					return nil, fmt.Errorf("invalid stored replacement reference")
+				}
+			}
+		}
 		if len(item.Refs) == 0 {
 			return nil, fmt.Errorf("incompatible inventory: missing references")
 		}

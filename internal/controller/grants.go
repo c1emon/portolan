@@ -188,6 +188,42 @@ func evolve(next State, f plan.Platform) State {
 		return item
 	}
 	for k, item := range next.Inventory {
+		if item.Type == "SNI" {
+			// Capture the outgoing association before shared references are
+			// reassigned. It is a cleanup condition, never a forwarding grant.
+			var replacements []plan.Reference
+			consider := func(old plan.Reference, existing bool) {
+				key := grantKey(old.Source, p.Ref{Host: item.Host, Object: old.Object, Parent: old.Parent})
+				g, active := grants[key]
+				if !active || next.PreviousOwners[g.Entry] != "" && next.Owners[g.Entry] != old.Source {
+					return
+				}
+				ref, ok := updates[key]
+				if !ok {
+					ref = old
+				}
+				if !existing && old.CNAME == "" && ref.CNAME == "" {
+					return
+				}
+				if ok {
+					pol := f.Policies[ref.Policy]
+					if _, uses := pol.Targets[item.Target]; uses || pol.Retired {
+						return
+					}
+				}
+				ref.Version = g.Version
+				if !slices.Contains(replacements, ref) {
+					replacements = append(replacements, ref)
+				}
+			}
+			for _, ref := range item.Replacements {
+				consider(ref, true)
+			}
+			for _, ref := range item.Refs {
+				consider(ref, false)
+			}
+			item.Replacements = replacements
+		}
 		if refs := current[k]; len(refs) > 0 {
 			item.Refs = refs
 		}

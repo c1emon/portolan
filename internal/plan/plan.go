@@ -17,6 +17,8 @@ import (
 
 type Item struct {
 	Intent
+	// DNS replacements that must finish before this SNI can be removed.
+	Replacements    []Reference `json:",omitempty"`
 	Slot            int
 	Want            *pub.Value
 	RemoteID, Proof string
@@ -592,6 +594,7 @@ func matchMembers(in Input, groups map[string]Intent, conflict, held map[string]
 				i.Slot = slots[pos]
 			}
 			old := in.Inventory[i.Key()]
+			i.Replacements = old.Replacements
 			i.Confirmed, i.PendingWrite, i.Absent = old.Confirmed, old.PendingWrite, old.Absent
 			i.Attempt = old.Attempt
 			i.Action = old.Action

@@ -57,7 +57,7 @@ retry:
 		}
 	}
 	for _, ref := range s.Refs {
-		if ref.RequireBackend || s.Type == "SNI" && ref.CNAME != "" && s.Want == nil {
+		if ref.RequireBackend || s.Type == "SNI" && len(s.Replacements) > 0 && s.Want == nil {
 			for _, d := range planBefore.Steps {
 				if d.Host == ref.CNAME || d.Host == s.Host && d.Target != s.Target {
 					invalidate(ctx, d.Target, d.Host)
@@ -143,6 +143,7 @@ func (c *Engine) execute(ctx context.Context, s plan.Step, r plan.Report) (pub.R
 		return result, fmt.Errorf("operation evidence changed")
 	}
 	i.Refs = current.Refs
+	i.Replacements = current.Replacements
 	if conflicting {
 		c.state.Inventory[k] = i
 		return result, c.save()

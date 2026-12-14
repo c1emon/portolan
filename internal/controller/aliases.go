@@ -175,11 +175,16 @@ func (c *Engine) protectDependencies(r *plan.Report) {
 		if s.Type != "SNI" || s.Want != nil || s.Action != "delete" {
 			continue
 		}
-		for _, ref := range s.Refs {
-			if ref.CNAME == "" || !slices.ContainsFunc(c.state.Sources[ref.Source].Active, func(d p.Declaration) bool {
-				return d.Host == s.Host && d.Object == ref.Object && d.Parent == ref.Parent && d.CNAME != ""
-			}) {
-				continue
+		for _, ref := range s.Replacements {
+			required := map[string]bool{}
+			pol := c.platform.Policies[ref.Policy]
+			if pol.Mode == "manual" {
+				s.Mode = "manual"
+			}
+			for id := range pol.Targets {
+				if c.platform.Targets[id].Type != "caddy" {
+					required[id] = true
+				}
 			}
 			for _, d := range r.Steps {
 				if d.Host != s.Host || d.Type == "SNI" || d.Alternative {
@@ -188,10 +193,16 @@ func (c *Engine) protectDependencies(r *plan.Report) {
 				if !slices.ContainsFunc(d.Refs, func(v plan.Reference) bool { return v.EntranceID == ref.EntranceID && v.Source == ref.Source }) {
 					continue
 				}
+				if d.Want != nil {
+					delete(required, d.Target)
+				}
 				if d.Action != "none" && d.Action != "forget" || d.Want != nil && !dependencies(d, *r) {
 					s.Action, s.Reason = "wait", "retain entrance until DNS replacement verified on "+d.Target
 				}
 				s.PolicyDigest += memberConfirmation(d)
+			}
+			if len(required) > 0 || len(pol.Targets) == 0 {
+				s.Action, s.Reason = "wait", "retain entrance until replacement DNS is available"
 			}
 		}
 	}
@@ -220,9 +231,6 @@ func (c *Engine) extraReads(only string, in plan.Input) map[string]bool {
 		}
 	}
 	for _, cl := range in.Claims {
-		if cl.CNAME == "" {
-			continue
-		}
 		name, err := c.platform.Select(cl)
 		if err != nil {
 			continue
@@ -231,7 +239,7 @@ func (c *Engine) extraReads(only string, in plan.Input) map[string]bool {
 		_, stillUsed := pol.Targets[only]
 		if !stillUsed && c.platform.Targets[only].Type == "caddy" {
 			for _, i := range in.Inventory {
-				if i.Host == cl.Host && i.Target == only {
+				if i.Host == cl.Host && i.Target == only && len(i.Replacements) > 0 {
 					for id := range pol.Targets {
 						extra[plan.Group(id, cl.Host)] = true
 						if cl.RequireBackend {
