@@ -17,6 +17,9 @@ type Declaration struct {
 	Gateway, Listener, Policy string
 	Addresses                 []string `json:",omitempty"`
 	Backend                   string   `json:",omitempty"`
+	CNAME                     string   `json:",omitempty"`
+	RequireBackend            bool     `json:",omitempty"`
+	InheritRoute              bool     `json:",omitempty"`
 	Port                      int      `json:",omitempty"` // Resolved by the controller, never accepted from an agent.
 	Path                      string   `json:",omitempty"` // File path recorded in the source envelope.
 	EntranceID                string   `json:",omitempty"` // Derived from the authorized binding.
@@ -94,6 +97,25 @@ func Host(s string) bool {
 	}
 	return true
 }
+
+const AliasDiskFormat = 4
+
+func (d Declaration) ValidAlias() bool {
+	if d.CNAME == "" {
+		return !d.RequireBackend && !d.InheritRoute
+	}
+	_, err := netip.ParseAddr(d.CNAME)
+	return err != nil && Host(d.CNAME) && d.Host != d.CNAME && d.Backend == "" && (!d.InheritRoute || d.RequireBackend)
+}
+
+func (s Snapshot) HasAlias() bool {
+	for _, d := range s.Ready {
+		if d.CNAME != "" {
+			return true
+		}
+	}
+	return false
+}
 func (s Snapshot) Validate() error {
 	if s.Source == "" || s.Version == 0 || !s.Synced {
 		return errors.New("incomplete snapshot")
@@ -111,7 +133,7 @@ func (s Snapshot) Validate() error {
 	}
 	seen := map[Ref]bool{}
 	for i, d := range s.Ready {
-		if seen[d.Ref] || d.Object == "" || !Host(d.Host) || d.EntranceID != "" || d.Path != "" || d.Port != 0 {
+		if !d.ValidAlias() || seen[d.Ref] || d.Object == "" || !Host(d.Host) || d.EntranceID != "" || d.Path != "" || d.Port != 0 {
 			return fmt.Errorf("invalid declaration at index %d", i)
 		}
 		seen[d.Ref] = true

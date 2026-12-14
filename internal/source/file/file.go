@@ -137,7 +137,7 @@ func backend(n *yaml.Node) (p.Backend, error) {
 
 func declaration(n *yaml.Node) (p.Declaration, error) {
 	var d p.Declaration
-	m, err := fields(n, "hostname", "backend", "policy")
+	m, err := fields(n, "hostname", "backend", "policy", "cname", "requireBackend", "inheritRoute")
 	if err != nil {
 		return d, err
 	}
@@ -147,6 +147,19 @@ func declaration(n *yaml.Node) (p.Declaration, error) {
 	d.Object = d.Host
 	if d.Backend, err = identifier(m, "backend", true); err != nil {
 		return d, err
+	}
+	if d.CNAME, err = identifier(m, "cname", true); err != nil {
+		return d, err
+	}
+	for key, dst := range map[string]*bool{"requireBackend": &d.RequireBackend, "inheritRoute": &d.InheritRoute} {
+		if v := m[key]; v != nil {
+			if d.CNAME == "" || v.Kind != yaml.ScalarNode || v.ShortTag() != "!!bool" || v.Decode(dst) != nil {
+				return d, fmt.Errorf("%s requires cname and a boolean", key)
+			}
+		}
+	}
+	if !d.ValidAlias() {
+		return d, errors.New("invalid cname target, backend conflict or inheritRoute without requireBackend")
 	}
 	d.Policy, err = identifier(m, "policy", true)
 	return d, err

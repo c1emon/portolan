@@ -39,10 +39,18 @@ type ReportState struct {
 	Confirmed uint64 // Last durably recorded 204; zero for a new or legacy database.
 }
 
-func (r Reporter) previous(source string) (p.Snapshot, error) {
+func (r Reporter) previous(source string, diskFormat *int) (p.Snapshot, error) {
 	var last p.Snapshot
 	if err := r.DB.Load("snapshot", &last); err != nil {
 		return last, errors.New("cannot read persisted snapshot")
+	}
+	if diskFormat != nil {
+		*diskFormat = last.Format
+	}
+	if last.Format == p.AliasDiskFormat {
+		last.Format = p.IndependentFormat
+	} else if last.HasAlias() {
+		return last, errors.New("incompatible agent database")
 	}
 	if last.Source != "" && last.Source != source {
 		return last, errors.New("agent database belongs to another source")
@@ -54,7 +62,7 @@ func (r Reporter) previous(source string) (p.Snapshot, error) {
 }
 
 func (r Reporter) State(source string) (ReportState, error) {
-	last, err := r.previous(source)
+	last, err := r.previous(source, nil)
 	if err != nil {
 		return ReportState{}, err
 	}
@@ -144,7 +152,8 @@ func receiptError(resp *http.Response) error {
 }
 
 func (r Reporter) prepare(ctx context.Context, s p.Snapshot, checkpoint func(p.Snapshot) any) (*http.Request, uint64, error) {
-	old, err := r.previous(s.Source)
+	var format int
+	old, err := r.previous(s.Source, &format)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -157,7 +166,11 @@ func (r Reporter) prepare(ctx context.Context, s p.Snapshot, checkpoint func(p.S
 		}
 	}
 	if checkpoint != nil || old.Version != s.Version {
-		records := map[string]any{"snapshot": s}
+		disk := s
+		if format == p.AliasDiskFormat || s.HasAlias() {
+			disk.Format = p.AliasDiskFormat
+		}
+		records := map[string]any{"snapshot": disk}
 		if checkpoint != nil {
 			records["providerState"] = checkpoint(s)
 		}
