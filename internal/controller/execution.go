@@ -204,6 +204,11 @@ func (m *monitor) readback(ctx context.Context, a pub.Adapter, expected string, 
 		}
 	}
 	if i.Want == nil && found == nil {
+		// Absence alone does not prove that an unknown deletion terminated.
+		if i.Type == "CNAME" && result.Status == pub.Unknown {
+			result.Reason = "CNAME deletion awaiting terminal receipt"
+			return result
+		}
 		return pub.Result{Status: pub.Verified}
 	}
 	if found != nil && i.Want != nil && found.Value == *i.Want {

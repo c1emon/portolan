@@ -43,14 +43,15 @@ func protectAliases(in Input, r *Report) {
 		if graph[view] == nil {
 			graph[view] = edges{}
 		}
-		graph[view][h] = append(graph[view][h], v.Data)
+		graph[view][h] = append(graph[view][h], strings.ToLower(strings.TrimSuffix(v.Data, ".")))
 	}
 	for _, s := range r.Steps {
 		add(desired, s.Target, s.Host, s.Want)
 	}
 	managed := map[[2]string][]string{}
 	for _, i := range in.Inventory {
-		if i.Type != "CNAME" {
+		// A managed address can drift into a CNAME under the same remote ID.
+		if i.Type == "SNI" {
 			continue
 		}
 		key := [2]string{in.Platform.Targets[i.Target].DNSView(), i.Host}
@@ -139,7 +140,7 @@ func (i Item) unsettledAlias(v pub.View) bool {
 	}
 	if i.Action == "delete" {
 		// An empty pending view already classifies as verify, never forget.
-		return len(v.Members) != 0
+		return i.Last.Status == pub.Unknown || len(v.Members) != 0
 	}
 	if v.Pending {
 		return true
