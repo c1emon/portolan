@@ -107,7 +107,14 @@ func evolve(next State, f plan.Platform) State {
 				}
 				if dependent {
 					if target, ok := view.direct(cl.EntranceID, d.CNAME); ok {
-						phase += "/" + grants[grantKey(target.Source, target.Ref)].Version
+						versions := make([]string, 0, len(target.members))
+						for _, member := range target.members {
+							versions = append(versions, grants[grantKey(member.Source, member.Ref)].Version)
+						}
+						slices.Sort(versions)
+						for _, version := range versions {
+							phase += "/" + version
+						}
 					}
 				}
 				facts := []any{phase, ref, pol, targets, cl.Addresses, cl.Port, pending, next.PreviousOwners[entry], participants[entry], shared}

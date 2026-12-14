@@ -74,7 +74,7 @@ type Snapshot struct {
 	Source   string
 	Version  uint64
 	Synced   bool
-	Ready    []Declaration
+	Ready    Declarations
 	Waiting  []Pending
 }
 

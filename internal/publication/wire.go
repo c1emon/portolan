@@ -53,7 +53,30 @@ func DecodeSnapshot(raw []byte, s *Snapshot) error {
 		return errors.New("invalid Backends array")
 	}
 	next := Snapshot{Format: wire.Format, Source: wire.Source, Path: wire.Path, Version: wire.Version, Synced: wire.Synced, Ready: []Declaration{}, Waiting: wire.Waiting, Backends: wire.Backends}
-	for index, data := range wire.Ready {
+	if err := next.Ready.decode(wire.Ready); err != nil {
+		return err
+	}
+	*s = next
+	return nil
+}
+
+// Declarations uses the same presence-sensitive validation on disk as
+// the wire. A null CNAME must never turn into a default backend selection.
+type Declarations []Declaration
+
+func (ds *Declarations) UnmarshalJSON(raw []byte) error {
+	var items []json.RawMessage
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return err
+	}
+	return ds.decode(items)
+}
+func (ds *Declarations) decode(items []json.RawMessage) error {
+	var result Declarations
+	if items != nil {
+		result = make(Declarations, 0, len(items))
+	}
+	for index, data := range items {
 		var d struct {
 			Ref
 			Gateway, Listener, Policy                    string
@@ -73,8 +96,8 @@ func DecodeSnapshot(raw []byte, s *Snapshot) error {
 				return fmt.Errorf("invalid Ready declaration at index %d", index)
 			}
 		}
-		next.Ready = append(next.Ready, decl)
+		result = append(result, decl)
 	}
-	*s = next
+	*ds = result
 	return nil
 }

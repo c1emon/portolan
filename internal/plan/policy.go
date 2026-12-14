@@ -139,6 +139,9 @@ func (f Platform) Select(c Claim) (string, error) {
 	if _, ok := f.Policies[name]; !ok {
 		return "", fmt.Errorf("unavailable policy")
 	}
+	if c.CNAME != "" && f.Policies[name].Retired && len(f.Policies[name].Targets) == 0 {
+		return name, nil
+	}
 	alias, edge := f.aliasMode(f.Policies[name])
 	if alias && c.InheritRoute && !c.RequireBackend || alias != (c.CNAME != "") || alias && edge != c.InheritRoute {
 		return "", fmt.Errorf("incompatible declaration and policy")
@@ -305,7 +308,7 @@ func (f Platform) Validate(caps map[string][]string) error {
 		requiresDefault := b.DefaultBackend != ""
 		for _, name := range b.AllowedPolicies {
 			alias, _ := f.aliasMode(f.Policies[name])
-			requiresDefault = requiresDefault || !alias
+			requiresDefault = requiresDefault || !alias && !f.Policies[name].Retired
 		}
 		if _, err := b.SelectBackend(""); requiresDefault && err != nil {
 			return fmt.Errorf("binding %s: default %w", b.Source, err)

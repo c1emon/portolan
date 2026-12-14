@@ -17,10 +17,15 @@ func (s State) validateAliasRef(item plan.Item, r plan.Reference) error {
 	return nil
 }
 
+type serviceClaims struct {
+	plan.Claim
+	members []plan.Claim
+}
+
 // Resolve one logical service, never a chain. Identity can be authorized
 // before its address is known. Keep this separate from live publisher checks.
-func (c *Engine) direct(entry, host string) (plan.Claim, bool) {
-	var result plan.Claim
+func (c *Engine) direct(entry, host string) (serviceClaims, bool) {
+	var result serviceClaims
 	key := entry + "/" + host
 	for src, state := range c.state.Sources {
 		if c.state.PreviousOwners[key] != "" && c.state.Owners[key] != src {
@@ -39,12 +44,16 @@ func (c *Engine) direct(entry, host string) (plan.Claim, bool) {
 			if err != nil || c.platform.Policies[name].Retired {
 				continue
 			}
-			if result.Source != "" || d.CNAME != "" || c.state.Owners[key] != "" && c.state.Owners[key] != src {
-				return plan.Claim{}, false
+			if d.CNAME != "" || c.state.Owners[key] != "" && c.state.Owners[key] != src {
+				return serviceClaims{}, false
 			}
 			cl.EntranceID = entry
 			cl.Backend, _ = b.SelectBackend(d.Backend)
-			result = cl
+			if result.Source != "" && (result.Source != src || result.Backend != cl.Backend) {
+				return serviceClaims{}, false
+			}
+			result.Claim = cl
+			result.members = append(result.members, cl)
 		}
 	}
 	return result, result.Source != ""
@@ -272,10 +281,12 @@ func (c *Engine) addDirectReads(extra map[string]bool, cl plan.Claim, name, only
 	for _, id := range c.aliasChecks(cl.Reference(name), only) {
 		extra[plan.Group(id, cl.CNAME)] = true
 		if target, ok := c.direct(cl.EntranceID, cl.CNAME); ok {
-			policy, _ := c.platform.Select(target)
-			dep := plan.Merge(c.platform.Targets[id].Defaults, c.platform.Policies[policy].Targets[id]).DependsOn
-			if dep != "" {
-				extra[plan.Group(dep, cl.CNAME)] = true
+			for _, member := range target.members {
+				policy, _ := c.platform.Select(member)
+				dep := plan.Merge(c.platform.Targets[id].Defaults, c.platform.Policies[policy].Targets[id]).DependsOn
+				if dep != "" {
+					extra[plan.Group(dep, cl.CNAME)] = true
+				}
 			}
 		}
 	}

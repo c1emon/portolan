@@ -18,10 +18,10 @@ import (
 )
 
 type Source struct {
-	Candidates     []p.Declaration `json:",omitempty"`
+	Candidates     p.Declarations `json:",omitempty"`
 	AwaitingReplay bool
 	Snapshot       p.Snapshot
-	Active         []p.Declaration
+	Active         p.Declarations
 	Backends       map[string]p.Backend
 	Issues         []string
 }

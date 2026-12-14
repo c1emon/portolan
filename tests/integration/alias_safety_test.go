@@ -2,10 +2,12 @@ package integration
 
 import (
 	"context"
+	"encoding/json"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/c1emon/portolan/internal/agent"
 	"github.com/c1emon/portolan/internal/controller"
 	"github.com/c1emon/portolan/internal/plan"
 	p "github.com/c1emon/portolan/internal/publication"
@@ -221,5 +223,96 @@ func TestAliasReturnBackendRetainsSNI(t *testing.T) {
 	l.run()
 	if len(l.targets["edge"].records[aliasHost]) != 0 {
 		t.Fatal("SNI retained after explicit exit")
+	}
+}
+func TestAliasMultipleRoutes(t *testing.T) {
+	l := aliasLab(t)
+	a, b := route(), route()
+	b.Object = "fxep/second"
+	l.accept(snap(1, a, b))
+	l.run()
+	ss := l.step("public", "CNAME")
+	if ss.Action != "none" || len(ss.Refs) != 2 {
+		t.Fatalf("service not ready: %s, %d", ss.Action, len(ss.Refs))
+	}
+	s := aliasDoc(t, 1, "requireBackend: true")
+	l.accept(s)
+	l.run()
+	if len(l.targets["public"].records[aliasHost]) == 0 {
+		t.Errorf("identical service references rejected: %v", l.step("public", "CNAME").Reason)
+	}
+}
+func TestAliasMalformedDisk(t *testing.T) {
+	l := aliasLab(t)
+	l.cfg.Platform.Bindings[1].DefaultBackend = "vip"
+	l.configure()
+	l.accept(service(1))
+	l.accept(seaAddress(1, "192.0.2.1", 0))
+	st := stateOf(t, l)
+	st.Format = 4
+	raw, _ := json.Marshal(st)
+	var ser map[string]any
+	json.Unmarshal(raw, &ser)
+	file := ser["Sources"].(map[string]any)["file"].(map[string]any)
+	snapshot := file["Snapshot"].(map[string]any)
+	for _, d := range []any{file["Active"].([]any)[0], snapshot["Ready"].([]any)[0]} {
+		delete(d.(map[string]any), "Backend")
+		d.(map[string]any)["CNAME"] = nil
+	}
+	if e := l.db.Save("controller", ser); e != nil {
+		t.Fatal(e)
+	}
+	if _, err := controller.Open(l.db); err == nil {
+		t.Fatal("controller accepted malformed stored declaration")
+	}
+	snapshot["Format"] = 4
+	if e := l.db.Save("snapshot", snapshot); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := (agent.Reporter{DB: l.db}).State("file"); e == nil {
+		t.Error("agent accepted malformed persisted declaration")
+	}
+}
+func TestAliasRetire(t *testing.T) {
+	l := aliasLab(t)
+	l.accept(aliasDoc(t, 1, ""))
+	l.run()
+	if len(l.targets["public"].records[aliasHost]) == 0 {
+		t.Fatal("no alias to retire")
+	}
+	f := &l.cfg.Platform
+	pol := f.Policies["alias"]
+	pol.Retired = true
+	pol.Targets = nil
+	f.Policies["alias"] = pol
+	if e := l.engine.Configure(l.ctx, *f, l.ad); e != nil {
+		t.Fatal("cannot retire", e)
+	}
+	l.run()
+	if len(l.targets["public"].records[aliasHost]) > 0 {
+		t.Fatal("retirement blocked")
+	}
+}
+func TestAliasRetiredBackendDenied(t *testing.T) {
+	l := aliasLab(t)
+	f := &l.cfg.Platform
+	pol := f.Policies["alias"]
+	pol.Retired = true
+	pol.Targets = nil
+	f.Policies["alias"] = pol
+	l.configure()
+	l.accept(service(1))
+	l.accept(seaAddress(1, "192.0.2.1", 0))
+	l.run()
+	if len(l.targets["public"].records[host]) == 0 {
+		t.Fatal("no original")
+	}
+	s := service(2)
+	s.Ready[0].Backend = "forbidden"
+	s.Ready[0].Policy = "alias"
+	l.accept(s)
+	l.run()
+	if len(l.targets["public"].records[host]) == 0 {
+		t.Fatal("forbidden backend repointed to retired policy deleted original service")
 	}
 }
