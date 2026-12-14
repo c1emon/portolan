@@ -244,6 +244,9 @@ func Build(in Input) Report {
 			s.Action, s.Reason = "conflict", blocked[g]
 		case creating[g] != "" && creating[g] != k:
 			s.Action, s.Reason = "wait", "CNAME create awaiting ownership proof"
+		case in.Scopes[i.Target] != "" && in.Inventory[k].canConfirmDeletion(view):
+			s.Action, s.Mode, s.Scope = "confirm-delete", "manual", in.Scopes[i.Target]
+			s.Reason = "verify the previous CNAME deletion has terminated before settling its observed result"
 		case waitingGroups[g] != "":
 			s.Action, s.Reason = "wait", waitingGroups[g]
 		case view.Conflict != "":

@@ -83,7 +83,19 @@ retry:
 
 func (c *Engine) execute(ctx context.Context, s plan.Step, r plan.Report) (pub.Result, error) {
 	k := s.Key()
-	if s.Action == "forget" {
+	if s.Action == "confirm-delete" && len(s.Seen.Members) == 1 {
+		// The previous operation ended without deleting the managed record.
+		// Preserve ownership. A retry requires its own fresh authorization.
+		old := c.state.Inventory[k]
+		old.PendingWrite = nil
+		old.Action = ""
+		old.Last = pub.Result{Status: pub.Verified, ID: old.RemoteID}
+		old.Observed, old.ObservedAt = s.Seen, time.Now().UTC()
+		c.state.Inventory[k] = old
+		c.outcome(s, old.Last)
+		return old.Last, c.save()
+	}
+	if s.Action == "forget" || s.Action == "confirm-delete" {
 		c.outcome(s, pub.Result{Status: pub.Verified})
 		delete(c.state.Inventory, k)
 		return pub.Result{Status: pub.Verified}, c.save()

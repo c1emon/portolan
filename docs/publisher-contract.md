@@ -126,6 +126,12 @@ spec:
 
 同名可共存地址先验证新增成员，再移除退出成员。Cloudflare 不同值手工成员的按 ID 接管选项与独立创建分开，同值须显式接管。Cloudflare 地址与 CNAME 互换以及 RFC 2136 别名转地址，每次删除前重新核对入口和名称冲突。互斥切换可能短暂中断，删除确认不包含后续新增。RFC 2136 地址转别名必须先独立撤回地址。
 
+### 核清未决的 CNAME 删除
+
+Cloudflare 或 RFC 2136 的删除回执未知时，空读回和重启都会保留原记录的防环约束。先在目标侧核实原请求已终结，再查看最新计划的 Attempt、Scope 和 Seen。无法确认终结时保持等待。
+
+观测稳定且记录和证明均消失，或唯一受管记录仍与原值和归属一致时，计划可给出手动步骤 `confirm-delete`。取 `Confirmations` 中以 `/confirm-delete` 结尾的专用确认值执行 `portolan apply "$confirmation"`。执行时重新观测，条件变化会拒绝确认。该步骤只结算本地状态，不写远端。同名声明重新出现时，先核清原删除，再按最新授权重新计划。记录仍在时保留归属，后续删除按当前策略重新授权。首次创建专用的 `resolve-unowned` 不能核清删除。
+
 ## 执行结果与脚本
 
 `apply`、`adopt`、`resolve-unowned` 使用 plan 中各自的确认值。只有所选步骤已验证才返回 HTTP 200 和 CLI 退出码 0。JSON 中的 `Receipt.Step`、`Receipt.Action` 和 `Receipt.Result` 表示本次操作，`Steps` 和 `Confirmations` 是下一轮计划。接管只确认登记归属，核清只确认本地解除。

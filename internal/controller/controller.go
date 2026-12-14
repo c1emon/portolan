@@ -678,7 +678,7 @@ func (c *Engine) adopt(ctx context.Context, token string, selected *plan.Receipt
 	return fmt.Errorf("confirmation expired or ambiguous")
 }
 func dependencies(s plan.Step, r plan.Report) bool {
-	if s.DependsOn == "" || s.Want == nil {
+	if s.DependsOn == "" || s.Want == nil || s.Action == "confirm-delete" {
 		return true
 	}
 	for _, d := range r.Steps {
@@ -691,7 +691,7 @@ func dependencies(s plan.Step, r plan.Report) bool {
 
 func executable(action string) bool {
 	switch action {
-	case "create", "update", "delete", "forget":
+	case "create", "update", "delete", "forget", "confirm-delete":
 		return true
 	default:
 		return false
@@ -793,7 +793,7 @@ func (c *Engine) steps(ctx context.Context, confirmation string, attempted map[s
 			if attempted[attemptKey] && s.Action != "forget" {
 				continue
 			}
-			if !executable(s.Action) {
+			if !executable(s.Action) || s.Action == "confirm-delete" && confirmation == "" {
 				continue
 			}
 			// Retire verified inventory as part of the previously authorized

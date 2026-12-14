@@ -113,6 +113,16 @@ func TestAliasUnknownDeleteEmptyRead(t *testing.T) {
 	if len(remote.records["other.example.net"]) > 0 && len(l.targets["public"].records[aliasHost]) > 0 {
 		t.Error("created cycle")
 	}
+	stale := controller.Confirmation(l.step("public", "CNAME"))
+	delete(l.targets["public"].records, aliasHost)
+	if _, err := l.engine.Run(l.ctx, stale); err == nil {
+		t.Fatal("accepted changed observation")
+	}
+	confirmAliasDeletion(t, l, "public")
+	l.run()
+	if len(remote.records["other.example.net"]) != 1 {
+		t.Fatal("reverse write did not resume")
+	}
 }
 
 func TestAliasSharedEntranceBackground(t *testing.T) {
@@ -348,5 +358,90 @@ func TestAliasTransferRetainsSNI(t *testing.T) {
 	}
 	if len(l.targets["edge"].records[aliasHost]) == 0 {
 		t.Error("old SNI deleted despite failed DNS replacement")
+	}
+}
+
+func confirmAliasDeletion(t *testing.T, l *lab, id string) {
+	t.Helper()
+	s := l.step(id, "CNAME")
+	if s.Action != "confirm-delete" || s.Mode != "manual" {
+		t.Fatal(s.Action, s.Reason)
+	}
+	token := controller.Confirmation(s)
+	before := l.targets[id].writes
+	if err := l.engine.ResolveUnowned(l.ctx, token); err == nil {
+		t.Fatal("used first-create resolution for deletion")
+	}
+	if _, err := l.engine.Run(l.ctx, token); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.engine.Run(l.ctx, token); err == nil {
+		t.Fatal("confirmation replay")
+	}
+	if l.targets[id].writes != before {
+		t.Fatal("settlement mutated DNS")
+	}
+}
+func TestAliasDeleteStillPresent(t *testing.T) {
+	l := aliasLab(t)
+	a := l.ad["internal"].(*markerTarget)
+	delete(l.cfg.Platform.Policies["alias"].Targets, "public")
+	l.configure()
+	s := aliasDoc(t, 1, "")
+	l.accept(s)
+	l.run()
+	a.drop = true
+	s.Ready = nil
+	s.Version++
+	l.accept(s)
+	l.run()
+	l.restart()
+	confirmAliasDeletion(t, l, "internal")
+	if len(a.records[aliasHost]) != 1 {
+		t.Fatal("lost original member")
+	}
+	a.drop = false
+	l.run()
+	if len(a.records[aliasHost]) != 0 {
+		t.Fatal("retry did not finish")
+	}
+}
+
+func TestAliasReassertBeforeDeleteConfirmation(t *testing.T) {
+	for _, id := range []string{"public", "internal"} {
+		l := aliasLab(t)
+		if id == "public" {
+			l.ad[id] = &lostDelete{target: l.targets[id]}
+			delete(l.cfg.Platform.Policies["alias"].Targets, "internal")
+		} else {
+			delete(l.cfg.Platform.Policies["alias"].Targets, "public")
+		}
+		l.configure()
+		s := aliasDoc(t, 1, "")
+		l.accept(s)
+		l.run()
+		if id == "internal" {
+			l.ad[id].(*markerTarget).drop = true
+		}
+		s.Ready = nil
+		s.Version++
+		l.accept(s)
+		l.run()
+		delete(l.targets[id].records, aliasHost)
+		l.restart()
+		old := controller.Confirmation(l.step(id, "CNAME"))
+		l.accept(aliasDoc(t, 3, ""))
+		l.run()
+		if _, err := l.engine.Run(l.ctx, old); err == nil {
+			t.Fatal("old confirmation survived reassertion")
+		}
+		confirmAliasDeletion(t, l, id)
+		if id == "internal" {
+			l.ad[id].(*markerTarget).drop = false
+		}
+		l.run()
+		if len(l.targets[id].records[aliasHost]) != 1 {
+			t.Fatal("did not republish", id)
+		}
 	}
 }

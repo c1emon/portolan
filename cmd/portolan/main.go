@@ -592,7 +592,7 @@ func client(ctx context.Context, args []string) error {
 	valid := rcp.Action == args[0] && args[0] != "apply"
 	if args[0] == "apply" {
 		switch rcp.Action {
-		case "create", "delete", "update", "forget":
+		case "create", "delete", "update", "forget", "confirm-delete":
 			valid = true
 		}
 	}

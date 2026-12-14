@@ -75,7 +75,7 @@ func protectAliases(in Input, r *Report) {
 	}
 	for n := range r.Steps {
 		s := &r.Steps[n]
-		if s.Type != "CNAME" || s.Want == nil || s.Action == "conflict" {
+		if s.Type != "CNAME" || s.Want == nil || s.Action == "conflict" || s.Action == "confirm-delete" {
 			continue
 		}
 		view := in.Platform.Targets[s.Target].DNSView()
@@ -122,6 +122,26 @@ func (f Platform) DirectDNS(id, host string) string {
 		}
 	}
 	return selected
+}
+
+func (i Item) unknownAliasDelete() bool {
+	return i.Type == "CNAME" && i.Action == "delete" && i.Attempt != "" && i.Want == nil && i.Last.Status == pub.Unknown
+}
+
+// An administrator can attest termination only against an unambiguous
+// absence or the unchanged managed record. This never authorizes a write.
+func (i Item) canConfirmDeletion(v pub.View) bool {
+	if !i.unknownAliasDelete() || v.Pending || v.Conflict != "" {
+		return false
+	}
+	if len(v.Members) == 0 {
+		return true
+	}
+	if len(v.Members) != 1 {
+		return false
+	}
+	m := v.Members[0]
+	return i.RemoteID != "" && m.ID == i.RemoteID && m.Proof == i.Proof && i.Confirmed != nil && m.Value == *i.Confirmed
 }
 
 // A new RFC 2136 slot must not bypass an unresolved sibling. Marker

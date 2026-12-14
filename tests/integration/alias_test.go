@@ -730,6 +730,12 @@ func TestAliasPendingImages(t *testing.T) {
 		}
 		if deleting {
 			delete(a.records, aliasHost)
+			l.restart()
+			l.run()
+			if len(a.records[host]) != 0 {
+				t.Fatal("released after transient absence")
+			}
+			confirmAliasDeletion(t, l, "internal")
 		} else {
 			a.records[aliasHost][0].Value = *i.PendingWrite.After
 		}
