@@ -88,6 +88,40 @@ Gateway 重建、VIP 暂缺或监听尚未同步时，受影响的声明等待�
 
 首期可先实现 Publisher 本地执行，远程执行协议留待细化。
 
+## 下一版本需求：由来源声明 CNAME（待实现）
+
+v0.3.0 的 CNAME 目标由 Controller 发布策略固定。下一版本计划让 File 和 Nacos 在业务条目中直接声明别名及目标，多个目标可复用同一条获准的 DNS 策略。已有的固定目标策略继续有效，来源不能覆盖其目标。
+
+```yaml
+publications:
+  - hostname: cdn.example.com
+    cname: example.vendor-cdn.com
+  - hostname: docs.example.com
+    cname: wiki.example.com
+    requireBackend: true
+  - hostname: help.example.com
+    cname: wiki.example.com
+    requireBackend: true
+    inheritRoute: true
+    policy: alias-edge
+```
+
+示例中默认策略只发布 DNS，`alias-edge` 同时授权入口和 DNS。两个布尔开关仅用于 `cname` 条目，默认均为 `false`。
+
+- **声明与授权。** `cname` 与 `backend` 互斥，别名不继承默认后端。Controller 校验发布名称和记录类型，策略须明确允许来源自选目标。禁止自指、受管别名循环、区域顶点 CNAME 及同名记录冲突。
+- **普通别名。** 仅发布 DNS，可指向任意格式合法的域名，无需目标白名单、受管声明或后端。目标撤销不触发别名撤回。仅发布普通别名的来源无需配置后端。
+- **后端校验。** `requireBackend: true` 要求目标服务在同一逻辑入口、同一 DNS 视图中已有效发布，且直接关联具有已确认地址的逻辑后端。允许跨 Provider，不沿多级别名查找。仅开启此项仍只发布 DNS。
+- **路由继承。** `inheritRoute: true` 要求显式开启 `requireBackend`。别名来源须获准使用对应入口并引用目标后端。为别名生成独立 Caddy SNI 规则，跟随目标路由的地址和端口，验证别名入口后再写入依赖它的 DNS。
+- **依赖变化。** 已授权目标退出或依赖暂缺时进入 Waiting，保留已有记录和路由，恢复后由后台自动重算。越权替换不占用域名，保留原有效声明，放权后须重新上报。仅后端地址变化无需改写同值 CNAME。
+- **身份与共享。** 依赖须核对实际 DNS 管理范围及所需的 Caddy 监听器。共享记录的校验与继承要求须一致，各获准引用均满足条件后才能写入。直接目标撤回重建或后端切回原值不能使过期确认重新生效。
+- **切换与恢复。** 受管环检查覆盖仍可能生效的未决写入。替换期间保留旧入口，直到相关 DNS 替换及归属均已核实。明确撤回别名只清理失去最后引用的受管对象。启用新语义后旧版须拒载对应数据库，传输仍采用 Format 3。
+- **HTTPS 访问。** 访问 `https://help.example.com` 时，入口按 `help.example.com` 分流。部署方仍须配置覆盖该别名的证书和下游 Host 匹配。三种模式均不探测实际 DNS 解析或业务可达性。
+- **验收。** File 与 Nacos 均覆盖新增、改指、撤回和越权拒绝，并验证跨来源依赖恢复、路由迁移和过期确认失效。保留既有归属、手动确认和安全撤回机制。无效输入不得删除原有效记录。
+
+### 后续需求（不纳入本期）
+
+- 后续再评估策略级强制校验、可配置的目标撤销策略和依赖关系查询。
+
 ## 验收场景
 
 | 场景 | 预期结果 |
