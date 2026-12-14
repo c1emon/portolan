@@ -176,8 +176,8 @@ func (c *Engine) protectDependencies(r *plan.Report) {
 			continue
 		}
 		for _, ref := range s.Refs {
-			if ref.CNAME == "" || ref.InheritRoute || !slices.ContainsFunc(c.state.Sources[ref.Source].Active, func(d p.Declaration) bool {
-				return d.Host == s.Host && d.Object == ref.Object && d.Parent == ref.Parent && d.CNAME != "" && !d.InheritRoute
+			if ref.CNAME == "" || !slices.ContainsFunc(c.state.Sources[ref.Source].Active, func(d p.Declaration) bool {
+				return d.Host == s.Host && d.Object == ref.Object && d.Parent == ref.Parent && d.CNAME != ""
 			}) {
 				continue
 			}
@@ -213,11 +213,15 @@ func (c *Engine) extraReads(only string, in plan.Input) map[string]bool {
 			continue
 		}
 		pol := c.platform.Policies[name]
-		if !cl.InheritRoute && c.platform.Targets[only].Type == "caddy" {
+		_, stillUsed := pol.Targets[only]
+		if !stillUsed && c.platform.Targets[only].Type == "caddy" {
 			for _, i := range in.Inventory {
 				if i.Host == cl.Host && i.Target == only {
 					for id := range pol.Targets {
 						extra[plan.Group(id, cl.Host)] = true
+						if cl.RequireBackend {
+							c.addDirectReads(extra, cl, name, id)
+						}
 					}
 					for _, old := range in.Inventory {
 						if old.Host == cl.Host {
@@ -227,19 +231,22 @@ func (c *Engine) extraReads(only string, in plan.Input) map[string]bool {
 				}
 			}
 		}
-		if _, ok := pol.Targets[only]; !ok || !cl.RequireBackend {
-			continue
-		}
-		for _, id := range c.aliasChecks(cl.Reference(name), only) {
-			extra[plan.Group(id, cl.CNAME)] = true
-			if target, ok := c.direct(cl.EntranceID, cl.CNAME); ok {
-				policy, _ := c.platform.Select(target)
-				dep := plan.Merge(c.platform.Targets[id].Defaults, c.platform.Policies[policy].Targets[id]).DependsOn
-				if dep != "" {
-					extra[plan.Group(dep, cl.CNAME)] = true
-				}
-			}
+		if stillUsed && cl.RequireBackend {
+			c.addDirectReads(extra, cl, name, only)
 		}
 	}
 	return extra
+}
+
+func (c *Engine) addDirectReads(extra map[string]bool, cl plan.Claim, name, only string) {
+	for _, id := range c.aliasChecks(cl.Reference(name), only) {
+		extra[plan.Group(id, cl.CNAME)] = true
+		if target, ok := c.direct(cl.EntranceID, cl.CNAME); ok {
+			policy, _ := c.platform.Select(target)
+			dep := plan.Merge(c.platform.Targets[id].Defaults, c.platform.Policies[policy].Targets[id]).DependsOn
+			if dep != "" {
+				extra[plan.Group(dep, cl.CNAME)] = true
+			}
+		}
+	}
 }

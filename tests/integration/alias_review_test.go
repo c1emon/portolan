@@ -48,3 +48,40 @@ func TestAliasCrossZoneDrift(t *testing.T) {
 		t.Fatal("did not recover after drift cleared")
 	}
 }
+func TestAliasEntranceMigration(t *testing.T) {
+	l := aliasLab(t)
+	l.accept(service(1))
+	l.accept(seaAddress(1, "192.0.2.1", 0))
+	l.accept(aliasDoc(t, 1, inheritFields))
+	l.run()
+	f := &l.cfg.Platform
+	f.Targets["other"] = plan.Target{Type: "caddy", Port: 443}
+	l.ad["other"] = &target{scope: "other", types: []string{"SNI"}, records: map[string][]pub.Member{}}
+	pol := f.Policies["inherit"]
+	delete(pol.Targets, "edge")
+	pol.Targets["other"] = plan.Options{}
+	for _, id := range []string{"public", "internal"} {
+		o := pol.Targets[id]
+		o.DependsOn = "other"
+		pol.Targets[id] = o
+	}
+	l.configure()
+	l.run()
+	if len(l.targets["edge"].records[aliasHost]) == 0 {
+		t.Error("removed live SNI while new instance lacks service")
+	}
+	l.restart()
+	l.run()
+	if len(l.targets["edge"].records[aliasHost]) != 1 {
+		t.Fatal("lost old SNI on restart")
+	}
+	l.policy(func(p *plan.Policy) { p.Targets["other"] = plan.Options{} })
+	l.run()
+	l.run()
+	if len(l.targets["edge"].records[aliasHost]) != 0 || len(l.ad["other"].(*target).records[aliasHost]) != 1 {
+		t.Fatal("failed to finish SNI migration")
+	}
+	if l.targets["public"].writes != 2 {
+		t.Fatal("rewrote DNS")
+	}
+}
