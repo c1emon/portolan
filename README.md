@@ -130,6 +130,20 @@ The [manual example](examples/rfc2136/README.md) publishes a dual-stack service 
 
 Verification covers only authoritative readback on the configured writer. It does not check replicas or client caches. The tested Technitium conditional forwarder lacks authoritative evidence. See the [interoperability results](docs/rfc2136-acceptance.md) and [ownership and recovery rules](docs/publisher-contract.md#rfc-2136-权威区域).
 
+### CNAME targets from File and Nacos
+
+File and Nacos can declare a CNAME target for each hostname when the Controller policy allows `record: {mode: cname, source: declaration}`. A policy with a fixed target keeps that target. See the [File policy](examples/file/controller-alias.json) and [example declarations](examples/nacos/aliases.yaml).
+
+| Declaration | What Portolan publishes |
+| --- | --- |
+| `cname` only | A DNS alias. The target can be external and needs no managed backend. |
+| Add `requireBackend: true` | A DNS alias once the target is published as a direct service on the same ingress and DNS view. |
+| Also add `inheritRoute: true` | A separate Caddy SNI route that follows the service backend, then the DNS alias after route verification. |
+
+Route inheritance requires permission to use the backend and a DNS policy that depends on the Caddy target. Provide a certificate covering the alias and configure the downstream service to accept its hostname. See the [cross-source example](examples/nacos/README.md#跨来源别名).
+
+Back up the databases and upgrade the Controller before the Agents. Older versions refuse databases that have persisted alias declarations. Review [authorization and rollback](docs/publisher-contract.md#来源指定-cname) before enabling this feature.
+
 ### Container image
 
 To run the Gateway API Agent in Kubernetes and connect it to an existing HTTPS Controller, use the [Kustomize example](examples/kustomize/gateway-agent/README.md).
@@ -144,13 +158,8 @@ Supply the credential environment variables referenced by the config. When the A
 
 - Run `go test ./...` for the full test suite. [Local integration test coverage](examples/sea/README.md#本地验收使用的组件)
 - [Docker and File acceptance tests](docs/docker-acceptance.md) covered Traefik discovery, backend changes, Engine identity checks, and withdrawal with Caddy and Technitium.
+- [File CNAME acceptance tests](docs/controller-acceptance.md#来源声明-cname) covered all three alias modes, route migration, and interrupted DNS writes on an isolated VM with Caddy and Technitium.
 - [Private-network reconciliation tests](docs/controller-acceptance.md) covered 20 hostnames, 80 HTTPS probes, target outages, interrupted writes and credential rotation with Gateway API, Caddy and an RFC 2136 primary zone. This run excluded Cloudflare.
 - The historical Sea and Nacos 3.2.4 deployment test verified IPv4 and IPv6 HTTPS through Caddy and the Gateway, internal DNS answers, and the creation, update, and withdrawal of authoritative Cloudflare CNAME records. [Deployment test results](docs/nacos-acceptance.md)
 - For ownership, adoption, and recovery after partial writes, see the [project requirements](docs/requirements.md) and [publisher contract](docs/publisher-contract.md).
 - [Controller framework reuse options](docs/controller-framework-options.md) records open questions about scheduling, retries, Kubernetes caching, and DNS planning.
-
-### File / Nacos 自选 CNAME
-
-显式开放 `record.source=declaration` 后可发布[无后端的 DNS 别名](examples/file/controller-alias.json)，或[跨来源校验后端并继承入口](examples/nacos/README.md#跨来源别名)。先升级 Controller 再升级 Agent。首次持久化别名后旧版拒载，请先备份并阅读[授权、Waiting 排查与回退](docs/publisher-contract.md#来源指定-cname)。
-
-[File 来源实机验收](docs/controller-acceptance.md#来源声明-cname)覆盖三种别名模式、入口切换和 DNS 写入中断恢复。
