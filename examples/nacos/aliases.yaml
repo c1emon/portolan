@@ -1,0 +1,11 @@
+publications:
+  - hostname: docs.example.com
+    cname: manuals.example.net
+  - hostname: help.example.com
+    cname: wiki.example.com
+    requireBackend: true
+  - hostname: guide.example.com
+    cname: wiki.example.com
+    requireBackend: true
+    inheritRoute: true
+    policy: alias-edge
