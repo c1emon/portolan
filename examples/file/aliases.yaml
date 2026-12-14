@@ -1,0 +1,3 @@
+publications:
+  - hostname: docs.example.com
+    cname: manuals.example.net

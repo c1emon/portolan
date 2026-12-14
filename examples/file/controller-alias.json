@@ -1,0 +1,20 @@
+{
+  "listen": "127.0.0.1:9080",
+  "database": "controller.db",
+  "adminCredential": "PORTOLAN_ADMIN_TOKEN",
+  "sourceCredentials": {"infra-file":"PORTOLAN_FILE_TOKEN"},
+  "platform": {
+    "targets": {
+      "public": {"type":"cloudflare","zone":"example.com","defaults":{"ttl":300,"proxied":false}}
+    },
+    "policies": {
+      "alias":{"mode":"auto","targets":{"public":{"record":{"mode":"cname","source":"declaration"}}}}
+    },
+    "bindings":[
+      {"source":"infra-file","allowedDomains":["docs.example.com"],"entrance":"edge","defaultPolicy":"alias","allowedPolicies":["alias"]}
+    ]
+  },
+  "connections": {
+    "public":{"zoneID":"0123456789abcdef0123456789abcdef","credentialRef":"CF_DNS_TOKEN"}
+  }
+}

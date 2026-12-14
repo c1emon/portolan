@@ -55,6 +55,9 @@ type Claim struct {
 	p.Declaration
 }
 type Reference struct {
+	CNAME                                                               string `json:",omitempty"`
+	RequireBackend                                                      bool   `json:",omitempty"`
+	InheritRoute                                                        bool   `json:",omitempty"`
 	Version                                                             string
 	Source, Object, Parent, Policy, Gateway, Listener, EntranceID, Path string
 	Backend, BackendObject                                              string        `json:",omitempty"`
@@ -62,7 +65,7 @@ type Reference struct {
 }
 
 func (c Claim) Reference(policy string) Reference {
-	return Reference{Version: c.Version, Source: c.Source, Object: c.Object, Parent: c.Parent, Policy: policy, Gateway: c.Gateway, Listener: c.Listener, EntranceID: c.EntranceID, Path: c.Path}
+	return Reference{CNAME: c.CNAME, RequireBackend: c.RequireBackend, InheritRoute: c.InheritRoute, Version: c.Version, Source: c.Source, Object: c.Object, Parent: c.Parent, Policy: policy, Gateway: c.Gateway, Listener: c.Listener, EntranceID: c.EntranceID, Path: c.Path}
 }
 
 func (f Platform) Reference(c Claim, policy string) Reference {
@@ -126,9 +129,7 @@ func (f Platform) Select(c Claim) (string, error) {
 	if !b.AllowsDomain(c.Host) {
 		return "", ErrDomainDenied
 	}
-	if _, err := b.SelectBackend(c.Backend); err != nil {
-		return "", err
-	}
+
 	name := c.Policy
 	if name == "" {
 		name = b.DefaultPolicy
@@ -138,7 +139,38 @@ func (f Platform) Select(c Claim) (string, error) {
 	if _, ok := f.Policies[name]; !ok {
 		return "", fmt.Errorf("unavailable policy")
 	}
+	if c.CNAME != "" && f.Policies[name].Retired && len(f.Policies[name].Targets) == 0 {
+		return name, nil
+	}
+	alias, edge := f.aliasMode(f.Policies[name])
+	if alias && c.InheritRoute && !c.RequireBackend || alias != (c.CNAME != "") || alias && edge != c.InheritRoute {
+		return "", fmt.Errorf("incompatible declaration and policy")
+	}
+	if !alias || c.InheritRoute && c.Backend != "" {
+		if _, err := b.SelectBackend(c.Backend); err != nil {
+			return "", err
+		}
+	}
+	if alias {
+		for id := range f.Policies[name].Targets {
+			t := f.Targets[id]
+			if t.Type != "caddy" && !strings.HasSuffix(c.Host, "."+t.Zone) {
+				return "", fmt.Errorf("CNAME at zone apex or outside zone")
+			}
+		}
+	}
 	return name, nil
+}
+func (f Platform) aliasMode(pol Policy) (alias, edge bool) {
+	for id, o := range pol.Targets {
+		if f.Targets[id].Type == "caddy" {
+			edge = true
+		}
+		if o.Record != nil && o.Record.Source == "declaration" {
+			alias = true
+		}
+	}
+	return
 }
 func values(t Target, o Options, backends []string) ([]pub.Value, error) {
 	if t.Type == "caddy" {
@@ -202,6 +234,9 @@ func values(t Target, o Options, backends []string) ([]pub.Value, error) {
 }
 func (f Platform) Validate(caps map[string][]string) error {
 	for id, t := range f.Targets {
+		if r := t.Defaults.Record; r != nil && r.Source == "declaration" {
+			return fmt.Errorf("declaration requires explicit policy override")
+		}
 		if !p.Host(id) || len(caps[id]) == 0 || t.Type != "caddy" && !p.Host(t.Zone) {
 			return fmt.Errorf("invalid target %s", id)
 		}
@@ -213,12 +248,22 @@ func (f Platform) Validate(caps map[string][]string) error {
 		if !pol.Retired && len(pol.Targets) == 0 {
 			return fmt.Errorf("policy %s requires non-empty targets", name)
 		}
+		alias, edge := f.aliasMode(pol)
+		used := map[string]bool{}
 		for id, over := range pol.Targets {
 			t, ok := f.Targets[id]
 			if !ok {
 				return fmt.Errorf("unknown target %s", id)
 			}
 			o := Merge(t.Defaults, over)
+			if alias && t.Type != "caddy" {
+				r := over.Record
+				if r == nil || r.Mode != "cname" || r.Source != "declaration" || r.Target != "" || r.Addresses != nil || edge && over.DependsOn == "" {
+					return fmt.Errorf("invalid declaration policy %s", name)
+				}
+				used[over.DependsOn] = true
+				o.Record = &Record{Mode: "cname", Target: "validation.invalid"}
+			}
 			vs, e := values(t, o, []string{"192.0.2.1", "2001:db8::1"})
 			if e != nil {
 				return fmt.Errorf("%s/%s: %w", name, id, e)
@@ -231,6 +276,13 @@ func (f Platform) Validate(caps map[string][]string) error {
 			if dep := o.DependsOn; dep != "" {
 				if _, ok := pol.Targets[dep]; !ok || f.Targets[dep].Type != "caddy" || t.Type == "caddy" {
 					return fmt.Errorf("invalid entrance dependency")
+				}
+			}
+		}
+		if alias {
+			for id := range pol.Targets {
+				if f.Targets[id].Type == "caddy" && !used[id] {
+					return fmt.Errorf("unused alias entrance %s", id)
 				}
 			}
 		}
@@ -253,7 +305,12 @@ func (f Platform) Validate(caps map[string][]string) error {
 		if !p.Host(b.Source) || (b.Gateway == "") != (b.Listener == "") || (b.Gateway != "" && !p.GatewayRef(b.Gateway)) || !p.Host(b.Entrance) {
 			return fmt.Errorf("invalid entrance binding for %s", b.Source)
 		}
-		if _, err := b.SelectBackend(""); err != nil {
+		requiresDefault := b.DefaultBackend != ""
+		for _, name := range b.AllowedPolicies {
+			alias, _ := f.aliasMode(f.Policies[name])
+			requiresDefault = requiresDefault || !alias && !f.Policies[name].Retired
+		}
+		if _, err := b.SelectBackend(""); requiresDefault && err != nil {
 			return fmt.Errorf("binding %s: default %w", b.Source, err)
 		}
 		for _, id := range b.AllowedBackends {
@@ -288,6 +345,9 @@ func targetGroups(c Claim, t Target, o Options) (map[string][]pub.Value, error) 
 	}
 	if t.Type == "caddy" && c.Port != 0 {
 		t.Port = c.Port
+	}
+	if o.Record != nil && o.Record.Source == "declaration" {
+		o.Record = &Record{Mode: "cname", Target: c.CNAME}
 	}
 	vs, err := values(t, o, c.Addresses)
 	if err != nil {

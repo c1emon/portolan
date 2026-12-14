@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"fmt"
 	"reflect"
+	"strings"
 	"time"
 
 	"github.com/c1emon/portolan/internal/plan"
@@ -45,10 +46,23 @@ retry:
 	if generation != c.configRevision {
 		invalidate(ctx, s.Target, "")
 	}
+	for _, g := range s.CNAMEChecks {
+		target, host, _ := strings.Cut(g, "/")
+		invalidate(ctx, target, host)
+	}
 	// A retiring member may have a different entrance from its replacements.
 	for _, member := range planBefore.Steps {
 		if member.Host == s.Host && member.Target == s.Target && member.DependsOn != "" {
 			invalidate(ctx, member.DependsOn, "")
+		}
+	}
+	for _, ref := range s.Refs {
+		if ref.RequireBackend || s.Type == "SNI" && len(s.Replacements) > 0 && s.Want == nil {
+			for _, d := range planBefore.Steps {
+				if d.Host == ref.CNAME || d.Host == s.Host && d.Target != s.Target {
+					invalidate(ctx, d.Target, d.Host)
+				}
+			}
 		}
 	}
 	r := c.calculate(context.WithValue(ctx, freshKey{}, true))
@@ -69,10 +83,28 @@ retry:
 
 func (c *Engine) execute(ctx context.Context, s plan.Step, r plan.Report) (pub.Result, error) {
 	k := s.Key()
-	if s.Action == "forget" {
+	if s.IsSettlement() && len(s.Seen.Members) == 1 {
+		// The previous operation ended without changing the managed record.
+		// Preserve ownership. A retry requires its own fresh authorization.
+		old := c.state.Inventory[k]
+		old.PendingWrite = nil
+		if s.Action == "confirm-update" {
+			old.Want = old.Confirmed
+		}
+		old.Action = ""
+		old.Last = pub.Result{Status: pub.Verified, ID: old.RemoteID}
+		old.Observed, old.ObservedAt = s.Seen, time.Now().UTC()
+		c.state.Inventory[k] = old
+		c.outcome(s, old.Last)
+		return old.Last, c.save()
+	}
+	if s.Action == "forget" || s.Action == "confirm-delete" {
 		c.outcome(s, pub.Result{Status: pub.Verified})
 		delete(c.state.Inventory, k)
 		return pub.Result{Status: pub.Verified}, c.save()
+	}
+	if s.IsSettlement() {
+		return pub.Result{Status: pub.Conflict, Reason: "missing managed record"}, nil
 	}
 	if c.platform.Targets[s.Target].Type == "rfc2136" {
 		return c.mutateDNS(ctx, s, r)
@@ -129,6 +161,7 @@ func (c *Engine) execute(ctx context.Context, s plan.Step, r plan.Report) (pub.R
 		return result, fmt.Errorf("operation evidence changed")
 	}
 	i.Refs = current.Refs
+	i.Replacements = current.Replacements
 	if conflicting {
 		c.state.Inventory[k] = i
 		return result, c.save()
@@ -190,6 +223,11 @@ func (m *monitor) readback(ctx context.Context, a pub.Adapter, expected string, 
 		}
 	}
 	if i.Want == nil && found == nil {
+		// Absence alone does not prove that an unknown deletion terminated.
+		if i.Type == "CNAME" && result.Status == pub.Unknown {
+			result.Reason = "CNAME deletion awaiting terminal receipt"
+			return result
+		}
 		return pub.Result{Status: pub.Verified}
 	}
 	if found != nil && i.Want != nil && found.Value == *i.Want {

@@ -162,6 +162,13 @@ func (c *Engine) configure(ctx context.Context, f plan.Platform, ad map[string]p
 			updated.AwaitingReplay = true
 			updated.Issues = append(updated.Issues, fmt.Sprintf("%s %s %s: awaiting authorized snapshot replay", id, d.Object, d.Host))
 		}
+		for _, d := range updated.Candidates {
+			if !slices.ContainsFunc(source.Candidates, func(v p.Declaration) bool { return reflect.DeepEqual(v, d) }) {
+				updated.AwaitingReplay = true
+				updated.Issues = append(updated.Issues, fmt.Sprintf("%s %s: awaiting authorized snapshot replay", id, d.Host))
+			}
+		}
+		updated.Candidates = source.Candidates
 		updated.Active = source.Active
 		if !reflect.DeepEqual(source, updated) {
 			next.Sources[id] = updated
@@ -191,8 +198,8 @@ func (c *Engine) configure(ctx context.Context, f plan.Platform, ad map[string]p
 	}
 	next.Owners = maps.Clone(next.Owners)
 	next.Provisional = maps.Clone(next.Provisional)
-	next.reconcileOwners()
-	changed = changed || !reflect.DeepEqual(next.Grants, c.state.Grants) || !reflect.DeepEqual(next.Inventory, c.state.Inventory) || !maps.Equal(next.Owners, c.state.Owners) || !maps.Equal(next.Provisional, c.state.Provisional)
+	next.reconcileOwnership(f)
+	changed = changed || !reflect.DeepEqual(next.Sources, c.state.Sources) || !reflect.DeepEqual(next.Grants, c.state.Grants) || !reflect.DeepEqual(next.Inventory, c.state.Inventory) || !maps.Equal(next.Owners, c.state.Owners) || !maps.Equal(next.Provisional, c.state.Provisional)
 	if changed {
 		if c.storageErr = c.db.Save("controller", next); c.storageErr != nil {
 			return nil, c.storageErr

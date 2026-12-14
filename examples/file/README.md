@@ -74,3 +74,7 @@ openspec validate --all --strict
 | OxiDNS 加载地址更新后，测试代理截住 reload 回执 | 从 DNS 直接读到新地址后向 Controller 发送 SIGKILL。使用原数据库重启，SNI 和 A 各保留一个原受管 ID，Sea 重报后归属仍为 File，双栈 HTTPS 请求返回预期回显。 |
 
 当前版本使用 RFC 2136 标记替身，对应的自动化回归可用 `go test ./tests/integration -run '^TestFileTransferRecoversCommittedDNSUpdate$' -count=1` 单独重跑。该回归用内存 DNS 目标复现写入已生效、回执尚未持久化的中断时序。
+
+### 仅发布别名
+
+配套使用 [controller-alias.json](controller-alias.json) 与 [aliases.yaml](aliases.yaml)，将 Agent 的 path 指向后者。该独立示例只授权 docs.example.com 的 DNS，不需要默认后端或 Caddy。不要用这份完整快照替换仍在使用的服务列表。升级前阅读 [Publisher 合同](../../docs/publisher-contract.md#来源指定-cname)。

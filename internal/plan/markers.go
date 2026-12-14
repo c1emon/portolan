@@ -141,7 +141,12 @@ func checkMarkers(v pub.View, keys []string, inventory map[string]Item) (map[str
 				before = before && current.TTL != q.After.TTL
 			}
 		}
-		if i.pendingCreate() && !exists && !after {
+		// An absent marker and value do not prove that a timed-out
+		// deletion has terminated. Keep both images until confirmation.
+		if i.unknownAliasDelete() && after {
+			continue
+		}
+		if i.pendingCreate() && !exists && !after || i.Type == "CNAME" && !after && before && (i.Last.Status == pub.Unknown || i.Last.Status == pub.Written) {
 			// A preimage is not a terminal receipt. Keep the original request.
 			continue
 		}

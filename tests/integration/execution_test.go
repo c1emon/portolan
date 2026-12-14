@@ -133,4 +133,29 @@ func TestManagementCLI(t *testing.T) {
 		defer bad.Close()
 		call(bad.URL, op, approved, "invalid controller response", false)
 	}
+	l := aliasLab(t)
+	l.ad["public"] = &lostDelete{target: l.targets["public"]}
+	api := &controller.API{Engine: l.engine}
+	setTokens(l, api, map[string]string{"admin-test": "@admin"})
+	server := httptest.NewServer(api)
+	defer server.Close()
+	s := aliasDoc(t, 1, "")
+	l.accept(s)
+	l.run()
+	marker := l.ad["internal"].(*markerTarget)
+	marker.drop = true
+	s.Version++
+	s.Ready[0].CNAME = "next.example.org"
+	l.accept(s)
+	l.run()
+	call(server.URL, "apply", controller.Confirmation(l.step("internal", "CNAME")), "confirm-update", true)
+	marker.drop = false
+	s.Version++
+	s.Ready = nil
+	l.accept(s)
+	l.run()
+	delete(l.targets["public"].records, aliasHost)
+	approval := controller.Confirmation(l.step("public", "CNAME"))
+	call(server.URL, "apply", approval, "confirm-delete", true)
+	call(server.URL, "apply", approval, "ownership conflict", false)
 }
