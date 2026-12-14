@@ -110,7 +110,25 @@ func evolve(next State, f plan.Platform) State {
 						phase += "/" + grants[grantKey(target.Source, target.Ref)].Version
 					}
 				}
-				g := grantVersion(prior[key], phase, ref, pol, targets, cl.Addresses, cl.Port, pending, next.PreviousOwners[entry], participants[entry], shared)
+				facts := []any{phase, ref, pol, targets, cl.Addresses, cl.Port, pending, next.PreviousOwners[entry], participants[entry], shared}
+				if d.CNAME != "" {
+					// A delegation can change without changing either publication's
+					// policy. Include only the selected scopes, not unrelated zone changes.
+					authorities := map[string][2]string{}
+					for id, t := range targets {
+						if t.Type == "caddy" {
+							continue
+						}
+						owner := f.DirectDNS(id, d.Host)
+						authorities["owner/"+id] = [2]string{owner, next.Scopes[owner]}
+						if dependent {
+							service := f.DirectDNS(id, d.CNAME)
+							authorities["service/"+id] = [2]string{service, next.Scopes[service]}
+						}
+					}
+					facts = append(facts, authorities)
+				}
+				g := grantVersion(prior[key], facts...)
 				g.Entry = entry
 				intents, invalid := f.ResolveTargets(cl, name, func(id string, _ error) {
 					if rejected[key] == nil {

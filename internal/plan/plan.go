@@ -476,6 +476,20 @@ func authorize(in Input, report *Report) authorization {
 			}
 
 		}
+		// A policy cannot write a parent-zone copy below a delegated child.
+		// Hold the affected view and its entrance while preserving other views.
+		if c.CNAME != "" {
+			for _, i := range intents {
+				if i.Type != "CNAME" || in.Platform.DirectDNS(i.Target, i.Host) == i.Target {
+					continue
+				}
+				why := "alias requires most specific authoritative zone for " + i.Host + " on " + i.Target
+				waitingGroups[Group(i.Target, i.Host)] = why
+				if i.DependsOn != "" {
+					waitingGroups[Group(i.DependsOn, i.Host)] = why
+				}
+			}
+		}
 		if owner == c.Source {
 			ownerRefs[entry] = append(ownerRefs[entry], in.Platform.Reference(c, name))
 		}

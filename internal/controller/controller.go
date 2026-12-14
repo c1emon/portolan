@@ -591,6 +591,13 @@ func (c *Engine) transferReferences(entry, source string, requireReady bool) ([]
 		if err != nil {
 			return nil, err
 		}
+		if requireReady && d.CNAME != "" {
+			for _, i := range intents {
+				if i.Type == "CNAME" && c.platform.DirectDNS(i.Target, i.Host) != i.Target {
+					return nil, fmt.Errorf("destination alias outside authoritative scope")
+				}
+			}
+		}
 		if len(intents) == 0 {
 			return nil, fmt.Errorf("transfer policy has no active targets")
 		}

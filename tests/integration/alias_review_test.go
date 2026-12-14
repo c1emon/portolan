@@ -85,3 +85,57 @@ func TestAliasEntranceMigration(t *testing.T) {
 		t.Fatal("rewrote DNS")
 	}
 }
+func TestAliasDelegatedOwner(t *testing.T) {
+	l := aliasLab(t)
+	childTarget(l, "child", "sub.example.com")
+	l.configure()
+	l.accept(service(1))
+	l.accept(seaAddress(1, "192.0.2.1", 0))
+	l.run()
+	s := aliasDoc(t, 1, "requireBackend: true")
+	s.Ready[0].Host = "alias.sub.example.com"
+	s.Ready[0].Object = s.Ready[0].Host
+	l.accept(s)
+	l.run()
+	if len(l.targets["public"].records[s.Ready[0].Host]) > 0 {
+		t.Error("wrote alias through parent despite more specific zone")
+	}
+	if len(l.targets["internal"].records[s.Ready[0].Host]) != 1 {
+		t.Fatal("independent view blocked")
+	}
+}
+func TestAliasDelegationInvalidatesApproval(t *testing.T) {
+	l := aliasLab(t)
+	f := &l.cfg.Platform
+	pol := f.Policies["alias"]
+	pol.Mode = "manual"
+	f.Policies["alias"] = pol
+	l.configure()
+	svc := service(1)
+	svc.Ready[0].Host = "blog.sub.example.com"
+	svc.Ready[0].Object = svc.Ready[0].Host
+	l.accept(svc)
+	l.accept(seaAddress(1, "192.0.2.1", 0))
+	l.run()
+	s := aliasDoc(t, 1, "requireBackend: true")
+	s.Ready[0].CNAME = svc.Ready[0].Host
+	l.accept(s)
+	token := controller.Confirmation(l.step("public", "CNAME"))
+	childTarget(l, "unrelated", "elsewhere.example.org")
+	l.configure()
+	if controller.Confirmation(l.step("public", "CNAME")) != token {
+		t.Fatal("unrelated authority revoked approval")
+	}
+	childTarget(l, "child", "sub.example.com")
+	l.configure()
+	if l.step("public", "CNAME").Action != "wait" {
+		t.Fatal("expected child wait")
+	}
+	delete(f.Targets, "child")
+	delete(l.ad, "child")
+	l.configure()
+	l.restart()
+	if _, err := l.engine.Run(l.ctx, token); err == nil {
+		t.Error("stale approval executed after disappearing authority")
+	}
+}
