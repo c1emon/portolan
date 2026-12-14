@@ -147,3 +147,7 @@ Supply the credential environment variables referenced by the config. When the A
 - [Private-network reconciliation tests](docs/controller-acceptance.md) covered 20 hostnames, 80 HTTPS probes, target outages, interrupted writes and credential rotation with Gateway API, Caddy and an RFC 2136 primary zone. This run excluded Cloudflare.
 - The historical Sea and Nacos 3.2.4 deployment test verified IPv4 and IPv6 HTTPS through Caddy and the Gateway, internal DNS answers, and the creation, update, and withdrawal of authoritative Cloudflare CNAME records. [Deployment test results](docs/nacos-acceptance.md)
 - For ownership, adoption, and recovery after partial writes, see the [project requirements](docs/requirements.md) and [publisher contract](docs/publisher-contract.md).
+
+### File / Nacos 自选 CNAME
+
+显式开放 `record.source=declaration` 后可发布[无后端的 DNS 别名](examples/file/controller-alias.json)，或[跨来源校验后端并继承入口](examples/nacos/README.md#跨来源别名)。先升级 Controller 再升级 Agent。首次持久化别名后旧版拒载，请先备份并阅读[授权、Waiting 排查与回退](docs/publisher-contract.md#来源指定-cname)。

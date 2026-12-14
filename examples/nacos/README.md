@@ -32,3 +32,7 @@
 ## 客户端选择
 
 官方 Go SDK 提供配置监听、故障转移文件及本地快照。在 `getConfigInner` 中，本地故障转移内容可直接作为成功结果返回，关闭快照回退也不会关闭这条路径。Portolan 每轮需要明确知道远端配置是否可读，因此直接使用官方 v3 Client HTTP API，复用项目现有的 HTTP 客户端与 File YAML 解码器。[SDK 读取实现](https://github.com/nacos-group/nacos-sdk-go/blob/master/clients/config_client/config_client.go) · [Nacos Client API](https://www.nacos.io/en/docs/latest/manual/user/open-api/)
+
+### 跨来源别名
+
+使用 [controller-alias.json](controller-alias.json)，由 [File](../file/services.yaml) 发布 wiki.example.com。将 [aliases.yaml](aliases.yaml) 作为 Nacos 示例配置项的完整内容。docs 只写 DNS，help 等待 wiki 后端与公网发布，guide 另需 docker-traefik 引用权。先核实 wiki 的 edge 路由和公网 DNS，再核实 guide 的独立 SNI 指向 192.0.2.25:8443，最后发布 guide 的 CNAME 到 wiki.example.com。下游需接受 guide 的 Host 和证书。见 [授权与回退](../../docs/publisher-contract.md#来源指定-cname)。
