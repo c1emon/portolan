@@ -84,7 +84,9 @@ module.exports = async function publish(github, { repo, ref, sha }, dir) {
       await repos.deleteReleaseAsset({ ...repo, asset_id: asset.id })
       await draft(release_id)
     }
-    await repos.uploadReleaseAsset({ ...target, name, data })
+    await repos.uploadReleaseAsset({
+      ...target, name, data, headers: { 'content-type': 'application/octet-stream' },
+    })
   }
 
   const uploaded = await assets()

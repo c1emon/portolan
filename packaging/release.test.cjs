@@ -26,7 +26,9 @@ function fixture(t) {
       releases.push(data)
       return { data }
     },
-    uploadReleaseAsset({ name, data }) {
+    uploadReleaseAsset({ name, data, headers }) {
+      assert.equal(headers?.['content-type'], 'application/octet-stream')
+      assert.ok(Buffer.isBuffer(data))
       if (state.interrupt === name) throw new Error('interrupted')
       writes.push(name)
       assets.push({ name, data, id: ++id, state: 'uploaded', uploader: { login: 'github-actions[bot]' } })
