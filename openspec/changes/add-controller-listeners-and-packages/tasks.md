@@ -16,8 +16,8 @@
 
 ## 3. 文档和验证
 
-- [ ] 3.1 更新 README、配置示例和安装说明，写明 TLS 规则、重启与回退、Linux 手动部署、版本查询、文件冲突及 OPNsense 基线。区分 FreeBSD 验证与 OPNsense 实机验证。
-- [ ] 3.2 运行 Go 测试和构建、工作流静态检查及 OpenSpec 严格校验，区分本地验证与待 CI 验证项。
+- [x] 3.1 更新 README、配置示例和安装说明，写明 TLS 规则、重启与回退、Linux 手动部署、版本查询、文件冲突及 OPNsense 基线。区分 FreeBSD 验证与 OPNsense 实机验证。
+- [x] 3.2 运行 Go 测试和构建、工作流静态检查及 OpenSpec 严格校验，区分本地验证与待 CI 验证项。
 
 ## 发布后
 

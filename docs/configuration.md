@@ -161,7 +161,7 @@ Start from the [Docker and File example](../examples/docker/controller.json) or 
 
 | JSON field | Type | Required or default | Meaning |
 | --- | --- | --- | --- |
-| `listen` | string | Required | API bind address and port, for example `127.0.0.1:9080` or `:9443`. Non-loopback listeners require TLS. |
+| `listen` | string or nonempty string array | Required | One or more distinct API bind addresses in `host:port` form. See [Controller listeners](#controller-listeners). |
 | `cert` | path | Required for TLS | PEM server certificate chain. Omit both TLS fields for loopback HTTP. |
 | `key` | path | Required for TLS | Matching PEM private key readable by the Controller. |
 | `database` | path | Required | Persistent writable bbolt file for accepted snapshots, ownership, inventory and recovery. |
@@ -172,6 +172,26 @@ Start from the [Docker and File example](../examples/docker/controller.json) or 
 | `platform.targets` | object | One per publisher instance | Target ID to publisher type and defaults. |
 | `platform.policies` | object | One per policy | Policy ID to execution mode and target options. |
 | `connections` | object | One per configured target | Use the same target IDs as `platform.targets`. Keep credentials here via references. |
+
+### Controller listeners
+
+Keep `"listen": "127.0.0.1:9080"` for a single local endpoint. For dual-stack HTTP on a host with IPv6 loopback, replace that field with `"listen": ["127.0.0.1:9080", "[::1]:9080"]`. HTTP requires every host to be a loopback IP or `localhost`, every actual bound address to be loopback, and both TLS fields to be absent.
+
+For a local endpoint and a private network endpoint, merge these top-level fields into the Controller configuration. Replace the example IP with an address assigned to the host.
+
+```json
+{
+  "listen": ["127.0.0.1:9443", "192.0.2.10:9443"],
+  "cert": "/etc/portolan/server.crt",
+  "key": "/etc/portolan/server.key"
+}
+```
+
+One matching PEM pair enables HTTPS on **all** addresses, including loopback. Use HTTPS in Agent URLs and `PORTOLAN_URL`, with a trusted certificate covering the names or IPs clients use. Wildcards such as `:9443`, `0.0.0.0:9443` and `[::]:9443` always require TLS. Before upgrading, remove any lone key on a loopback-only HTTP setup or supply its matching certificate. An incomplete, unreadable or mismatched pair prevents startup.
+
+Every address shares the API, credentials, state and one reconciliation loop. The Controller validates TLS and binds every address before opening its database or contacting targets. A failed bind releases all listeners. A listener failure during operation stops the group.
+
+Only the top-level `listen` accepts an array. Keep each Caddy connection's `listen` as a string. Blank entries and duplicate address strings are invalid. Reordering addresses or switching between a string and its one-element array allows other valid changes to reload. Changing the address set or TLS paths rejects the entire reload. Restart to apply those changes. Before rolling back to a single-address release, restore a string and point clients at that endpoint.
 
 ### Backend ownership and bindings
 

@@ -21,6 +21,16 @@ Docker 端点为隔离网络内无凭据的 `tcp://主机:端口`。Traefik 发�
 
 ## 上线和回退
 
+如需同时监听本机和内网，在 [controller.json](controller.json) 顶层替换 `listen` 并补齐证书和私钥。下面的示例地址需换成本机实际地址。两个入口都使用 HTTPS，证书需覆盖客户端使用的名称或 IP。修改监听集合后重启 Controller，回退旧版前恢复单字符串并同步调整客户端。Caddy 连接内的 `listen` 保持字符串。详见[监听规则](../../docs/configuration.md#controller-listeners)。
+
+```json
+{
+  "listen": ["127.0.0.1:9443", "192.0.2.10:9443"],
+  "cert": "/etc/portolan/server.crt",
+  "key": "/etc/portolan/server.key"
+}
+```
+
 1. 按 [controller.json](controller.json) 配置授权和实际发布目标。示例 Controller 监听本机回环，需自行提供 HTTPS 反向代理或配置 Controller TLS 并调整两个 Agent 地址。替换示例凭据引用对应的环境变量、地址和目标标识。将 [services/services.yaml](services/services.yaml) 的 `docker-one` 指向 Caddy 可达的反向代理入口。
 2. 在本目录设置 PORTOLAN_IMAGE、PORTOLAN_FILE_TOKEN、PORTOLAN_DOCKER_TOKEN，先执行 `docker compose up -d file-agent`，确认入口可用，再执行 `docker compose up -d docker-agent`。两个 Agent 使用同一镜像，各自的数据库卷不能混用。代理独占 Docker socket，挂载只读仍需 HAProxy 的 GET 路径限制。不要对外暴露 2375 或把业务容器接入 discovery 网络。
 3. 在业务 Compose 服务添加下列标签。示例中 Caddy 透传 TLS，需在 Traefik 的 `public` 入口为该域名配置有效证书。`requireTLS` 只控制发现时的标签筛选。无需给 Portolan 配置业务容器 IP 或端口。

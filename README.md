@@ -60,7 +60,9 @@ The example still publishes to Cloudflare. For a private network with Caddy and 
 
 ## Quick start
 
-See the [deployment configuration reference](docs/configuration.md) for parameter tables, defaults, environment variables, and reload behavior.
+For a prebuilt binary, [install a Debian, Ubuntu or FreeBSD package or extract a Linux archive](docs/installation.md). Run `portolan version` without configuration to check the release tag. In the examples below, use `portolan` in place of `./portolan` for a package installation.
+
+The Controller can serve several addresses with one API, authorization policy and state database. A single non-loopback address requires HTTPS on every listener. See the [listener examples and restart rules](docs/configuration.md#controller-listeners) and [deployment configuration reference](docs/configuration.md).
 
 From the repository root, use Go 1.27.4 to build Portolan and run the local publication scenario. The tests exercise publication, repair of a changed ingress route, and withdrawal using temporary state and test doubles. They require no cluster or cloud credentials.
 
