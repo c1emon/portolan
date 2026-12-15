@@ -34,6 +34,8 @@ import (
 	"github.com/c1emon/portolan/internal/store"
 )
 
+var version = "dev"
+
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
@@ -44,9 +46,15 @@ func main() {
 }
 func run(ctx context.Context, args []string) error {
 	if len(args) < 1 {
-		return fmt.Errorf("usage: portolan agent|controller CONFIG, status [sources|targets|failures], plan, apply|adopt|resolve-unowned CONFIRMATION, transfer ENTRY FROM TO")
+		return fmt.Errorf("usage: portolan version, agent|controller CONFIG, status [sources|targets|failures], plan, apply|adopt|resolve-unowned CONFIRMATION, transfer ENTRY FROM TO")
 	}
 	switch args[0] {
+	case "version":
+		if len(args) != 1 {
+			return errors.New("usage: portolan version")
+		}
+		_, err := fmt.Println("portolan", version)
+		return err
 	case "agent", "controller":
 		if len(args) != 2 {
 			return fmt.Errorf("expected config path")
