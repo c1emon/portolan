@@ -98,3 +98,25 @@ func TestRetiredPublisherPreflight(t *testing.T) {
 		}
 	}
 }
+
+func TestControllerListen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "controller.json")
+	read := func(doc string) (Controller, error) {
+		if err := os.WriteFile(path, []byte(doc), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var cfg Controller
+		err := Read(path, &cfg)
+		return cfg, err
+	}
+	for _, doc := range []string{`{}`, `{"listen":null}`, `{"listen":""}`, `{"listen":[]}`, `{"listen":["localhost:1",null]}`, `{"listen":[" "]}`, `{"listen":[1]}`, `{"listen":"localhost"}`, `{"listen":"localhost:65536"}`, `{"listen":"localhost:"}`, `{"listen":["localhost:1","localhost:1"]}`} {
+		if _, err := read(doc); err == nil {
+			t.Errorf("accepted %s", doc)
+		}
+	}
+	for _, doc := range []string{`{"listen":"localhost:1"}`, `{"listen":["localhost:1"]}`, `{"listen":["localhost:2","localhost:1"]}`} {
+		if c, err := read(doc); err != nil || c.Listen[0] != "localhost:1" {
+			t.Fatalf("normalizing %s: %v", doc, err)
+		}
+	}
+}

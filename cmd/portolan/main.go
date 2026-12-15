@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"reflect"
+	"slices"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -396,10 +397,11 @@ func serve(ctx context.Context, path string) error {
 	if e := config.Read(path, &cfg); e != nil {
 		return e
 	}
-	host, _, e := net.SplitHostPort(cfg.Listen)
-	if e != nil || (!config.Loopback(host) && (cfg.Cert == "" || cfg.Key == "")) {
-		return fmt.Errorf("remote controller listener requires TLS")
+	listeners, tlsConfig, e := bindController(cfg, net.Listen)
+	if e != nil {
+		return e
 	}
+	defer closeListeners(listeners)
 	db, e := store.Open(cfg.Database)
 	if e != nil {
 		return e
@@ -442,19 +444,6 @@ func serve(ctx context.Context, path string) error {
 			log.Print(err)
 		}
 	}
-	srv := http.Server{Addr: cfg.Listen, Handler: api, ReadHeaderTimeout: 5 * time.Second}
-	done := make(chan error, 1)
-	cert, key := cfg.Cert, cfg.Key
-	go func() {
-		if cert != "" {
-			done <- srv.ListenAndServeTLS(cert, key)
-		} else {
-			done <- srv.ListenAndServe()
-		}
-	}()
-	defer srv.Close()
-	sub, stop := context.WithCancel(ctx)
-	defer stop()
 	reload := func() {
 		var next config.Controller
 		if err := config.Read(path, &next); err != nil {
@@ -464,7 +453,7 @@ func serve(ctx context.Context, path string) error {
 			eng.ConfigRejected(false)
 			lastReloadError = ""
 		} else {
-			if next.Database != cfg.Database || next.Listen != cfg.Listen || next.Cert != cfg.Cert || next.Key != cfg.Key {
+			if next.Database != cfg.Database || !slices.Equal(next.Listen, cfg.Listen) || next.Cert != cfg.Cert || next.Key != cfg.Key {
 				eng.ConfigRejected(true)
 				reportReload(errors.New("listener and database changes require restart"))
 			} else if remaining, err := configure(next, false); err != nil {
@@ -484,16 +473,9 @@ func serve(ctx context.Context, path string) error {
 			}
 		}
 	}
-	reconcile := make(chan error, 1)
-	go func() { reconcile <- api.Reconcile(sub, interval, reload) }()
-	select {
-	case err := <-reconcile:
-		return err
-	case err := <-done:
-		stop()
-		<-reconcile
-		return err
-	}
+	return runListeners(ctx, listeners, tlsConfig, api, func(sub context.Context) error {
+		return api.Reconcile(sub, interval, reload)
+	})
 }
 func client(ctx context.Context, args []string) error {
 	base := os.Getenv("PORTOLAN_URL")

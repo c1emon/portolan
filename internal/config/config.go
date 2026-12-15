@@ -29,12 +29,48 @@ type Connection struct {
 	URL, CredentialRef, Server, Identity, Listen, ZoneID, KeyName string
 	Insert                                                        *int
 }
+
+// ListenAddresses keeps a canonical order for whole-configuration reloads.
+type ListenAddresses []string
+
+func (a *ListenAddresses) UnmarshalJSON(data []byte) error {
+	var values []string
+	if data[0] == '"' {
+		var value string
+		if err := json.Unmarshal(data, &value); err != nil {
+			return err
+		}
+		values = []string{value}
+	} else if err := json.Unmarshal(data, &values); err != nil {
+		return errors.New("listen must be an address or address array")
+	}
+	if len(values) == 0 {
+		return errors.New("listen must not be empty")
+	}
+	slices.Sort(values)
+	for i, addr := range values {
+		_, port, err := net.SplitHostPort(addr)
+		if err != nil || port == "" || strings.IndexFunc(addr, unicode.IsSpace) >= 0 {
+			return errors.New("invalid listen address")
+		}
+		if _, err := net.LookupPort("tcp", port); err != nil {
+			return errors.New("invalid listen port")
+		}
+		if i > 0 && addr == values[i-1] {
+			return errors.New("duplicate listen address")
+		}
+	}
+	*a = values
+	return nil
+}
+
 type Controller struct {
-	Platform                    plan.Platform
-	Connections                 map[string]Connection
-	SourceCredentials           map[string]string
-	AdminCredential             string
-	Listen, Database, Cert, Key string
+	Platform            plan.Platform
+	Connections         map[string]Connection
+	SourceCredentials   map[string]string
+	AdminCredential     string
+	Listen              ListenAddresses
+	Database, Cert, Key string
 }
 type Nacos struct {
 	URL, NamespaceID, GroupName, DataID, UsernameRef, PasswordRef string
@@ -84,7 +120,12 @@ func Read(path string, out any) error {
 		return err
 	}
 	if c, ok := out.(*Controller); ok {
-		return c.checkPublishers()
+		if err := c.checkPublishers(); err != nil {
+			return err
+		}
+		if len(c.Listen) == 0 {
+			return errors.New("controller listen is required")
+		}
 	}
 	return nil
 }

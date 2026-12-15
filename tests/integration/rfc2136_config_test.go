@@ -108,7 +108,7 @@ func TestRFC2136ControllerExampleAndReload(t *testing.T) {
 	if err := config.Read(filepath.Join("..", "..", "examples", "rfc2136", "agent.json"), &agent); err != nil {
 		t.Fatal(err)
 	}
-	if agent.CredentialRef != cfg.SourceCredentials[agent.Source] || agent.Controller != "http://"+cfg.Listen {
+	if len(cfg.Listen) != 1 || agent.CredentialRef != cfg.SourceCredentials[agent.Source] || agent.Controller != "http://"+cfg.Listen[0] {
 		t.Fatal("inconsistent agent configuration")
 	}
 	snapshot, err := (filesource.Reader{Path: filepath.Join("..", "..", agent.Path), Source: agent.Source}).Read()

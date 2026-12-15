@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -24,10 +26,11 @@ import (
 
 // A failed candidate cannot rotate identity independently of its policy.
 func TestControllerReloadWhileTargetOffline(t *testing.T) {
-	t.Run("candidate_recovers", func(t *testing.T) { testOfflineReload(t, false) })
-	t.Run("original_recovers", func(t *testing.T) { testOfflineReload(t, true) })
+	t.Run("candidate_recovers", func(t *testing.T) { testOfflineReload(t, false, true) })
+	t.Run("single_to_array", func(t *testing.T) { testOfflineReload(t, false, false) })
+	t.Run("original_recovers", func(t *testing.T) { testOfflineReload(t, true, false) })
 }
-func testOfflineReload(t *testing.T, invalid bool) {
+func testOfflineReload(t *testing.T, invalid, multi bool) {
 	var online atomic.Bool
 	var writes, requests atomic.Int32
 	edge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -52,20 +55,32 @@ func testOfflineReload(t *testing.T, invalid bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	addr := ln.Addr().String()
+	peer, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ln.Addr().String() > peer.Addr().String() {
+		ln, peer = peer, ln
+	}
+	addr, readAddr := ln.Addr().String(), peer.Addr().String()
 	ln.Close()
+	defer peer.Close()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "controller.json")
-	cfg := config.Controller{Listen: addr, Database: filepath.Join(dir, "controller.db"), AdminCredential: "TEST_ADMIN", SourceCredentials: map[string]string{"sea": "TEST_SOURCE_1"},
+	cfg := config.Controller{Listen: config.ListenAddresses{addr}, Database: filepath.Join(dir, "controller.db"), AdminCredential: "TEST_ADMIN", SourceCredentials: map[string]string{"sea": "TEST_SOURCE_1"},
 		Platform:    plan.Platform{BackendSources: map[string]plan.BackendSource{"vip": {Source: "sea", Gateway: "gw/public"}}, Targets: map[string]plan.Target{"edge": {Type: "caddy", Port: 443}}, Policies: map[string]plan.Policy{"publish": {Mode: "auto", Targets: map[string]plan.Options{"edge": {}}}}, Bindings: []plan.Binding{{Source: "sea", Gateway: "gw/public", Listener: "https", DefaultPolicy: "publish", AllowedPolicies: []string{"publish"}, Entrance: "edge", DefaultBackend: "vip", AllowedBackends: []string{"vip"}}}},
 		Connections: map[string]config.Connection{"edge": {URL: edge.URL, Server: "front", Identity: "edge-device", Listen: ":443"}}}
 	if invalid {
 		cfg.Platform.Policies["publish"] = plan.Policy{Mode: "manual", Targets: map[string]plan.Options{"edge": {}}}
 	}
+	single := false
 	writeConfig := func() {
 		b, err := json.Marshal(cfg)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if single {
+			b = bytes.Replace(b, []byte(`["`+addr+`"]`), []byte(`"`+addr+`"`), 1)
 		}
 		if err = os.WriteFile(path+".new", b, 0600); err != nil {
 			t.Fatal(err)
@@ -82,6 +97,32 @@ func testOfflineReload(t *testing.T, invalid bool) {
 	}
 	delete(cfg.Platform.Targets, "legacy")
 	delete(cfg.Connections, "legacy")
+	cfg.Listen = append(cfg.Listen, readAddr)
+	writeConfig()
+	for _, existing := range []bool{false, true} {
+		if existing {
+			if err := os.WriteFile(cfg.Database, []byte("sentinel"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := serve(t.Context(), path); err == nil || !strings.Contains(err.Error(), readAddr) || requests.Load() != 0 {
+			t.Fatalf("bind failure: %v", err)
+		}
+		b, err := os.ReadFile(cfg.Database)
+		if existing && (err != nil || string(b) != "sentinel") || !existing && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("database touched before bind")
+		}
+		assertReleased(t, addr)
+	}
+	if err := os.Remove(cfg.Database); err != nil {
+		t.Fatal(err)
+	}
+	peer.Close()
+	if !multi {
+		cfg.Listen = cfg.Listen[:1]
+		readAddr = addr
+		single = true
+	}
 	writeConfig()
 	logs := &reloadLog{}
 	previous := log.Writer()
@@ -102,7 +143,11 @@ func testOfflineReload(t *testing.T, invalid bool) {
 		t.Fatal(err)
 	}
 	request := func(method, path, token string, body []byte) (int, controller.Output) {
-		req, err := http.NewRequestWithContext(ctx, method, "http://"+addr+path, bytes.NewReader(body))
+		endpoint := addr
+		if method == "GET" {
+			endpoint = readAddr
+		}
+		req, err := http.NewRequestWithContext(ctx, method, "http://"+endpoint+path, bytes.NewReader(body))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -132,7 +177,24 @@ func testOfflineReload(t *testing.T, invalid bool) {
 		t.Fatal(desc)
 	}
 	await("offline target prevented snapshot acceptance", func() bool { status, _ := request("POST", "/snapshot", "old", body); return status == 204 })
+	single = false
 	cfg.SourceCredentials["sea"] = "TEST_SOURCE_2"
+	if multi {
+		cfg.Listen = cfg.Listen[:1]
+		writeConfig()
+		await("listener change not rejected", func() bool { request("POST", "/snapshot", "old", body); return logs.restart.Load() })
+		if status, _ := request("GET", "/plan", "admin", nil); status != 200 {
+			t.Fatal("second listener lost")
+		}
+		if status, _ := request("GET", "/plan", "old", nil); status == 200 {
+			t.Fatal("source allowed admin access")
+		}
+		if status, _ := request("POST", "/snapshot", "new", body); status != 401 {
+			t.Fatal("credential changed on restart-only reload")
+		}
+		cfg.Listen = append(cfg.Listen, readAddr)
+		slices.Reverse(cfg.Listen)
+	}
 	cfg.Platform.Targets["legacy"] = plan.Target{Type: "oxidns"}
 	cfg.Connections["legacy"] = config.Connection{CredentialRef: "sensitive-ref"}
 	writeConfig()
@@ -185,9 +247,12 @@ func testOfflineReload(t *testing.T, invalid bool) {
 	}
 }
 
-type reloadLog struct{ rejected, leaked, offline atomic.Bool }
+type reloadLog struct{ restart, rejected, leaked, offline atomic.Bool }
 
 func (l *reloadLog) Write(b []byte) (int, error) {
+	if bytes.Contains(b, []byte("require restart")) {
+		l.restart.Store(true)
+	}
 	if bytes.Contains(b, []byte("unverified target identity")) {
 		l.offline.Store(true)
 	}
