@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -410,6 +411,10 @@ func serve(ctx context.Context, path string) error {
 		return e
 	}
 	defer closeListeners(listeners)
+	return serveBound(ctx, path, cfg, listeners, tlsConfig)
+}
+
+func serveBound(ctx context.Context, path string, cfg config.Controller, listeners []net.Listener, tlsConfig *tls.Config) error {
 	db, e := store.Open(cfg.Database)
 	if e != nil {
 		return e
@@ -420,7 +425,7 @@ func serve(ctx context.Context, path string) error {
 		return e
 	}
 	api := &controller.API{Engine: eng, Wake: make(chan struct{}, 1)}
-	configure := func(c config.Controller, startup bool) ([]string, error) {
+	configure := func(ctx context.Context, c config.Controller, startup bool) ([]string, error) {
 		tokens, err := c.Tokens()
 		if err != nil {
 			if !startup {
@@ -437,7 +442,7 @@ func serve(ctx context.Context, path string) error {
 		}
 		return api.Configure(ctx, c.Platform, ad, tokens, startup)
 	}
-	offline, e := configure(cfg, true)
+	offline, e := configure(ctx, cfg, true)
 	if e != nil {
 		return e
 	}
@@ -452,7 +457,10 @@ func serve(ctx context.Context, path string) error {
 			log.Print(err)
 		}
 	}
-	reload := func() {
+	reload := func(ctx context.Context) {
+		if ctx.Err() != nil {
+			return
+		}
 		var next config.Controller
 		if err := config.Read(path, &next); err != nil {
 			eng.ConfigRejected(true)
@@ -464,7 +472,10 @@ func serve(ctx context.Context, path string) error {
 			if next.Database != cfg.Database || !slices.Equal(next.Listen, cfg.Listen) || next.Cert != cfg.Cert || next.Key != cfg.Key {
 				eng.ConfigRejected(true)
 				reportReload(errors.New("listener and database changes require restart"))
-			} else if remaining, err := configure(next, false); err != nil {
+			} else if remaining, err := configure(ctx, next, false); err != nil {
+				if ctx.Err() != nil {
+					return
+				}
 				reportReload(err)
 			} else {
 				lastReloadError = ""
@@ -472,8 +483,11 @@ func serve(ctx context.Context, path string) error {
 				cfg = next
 			}
 		}
-		if len(offline) > 0 && eng.RetryDue(offline) {
-			remaining, err := configure(cfg, true)
+		if ctx.Err() == nil && len(offline) > 0 && eng.RetryDue(offline) {
+			remaining, err := configure(ctx, cfg, true)
+			if ctx.Err() != nil {
+				return
+			}
 			if err != nil {
 				log.Print(err)
 			} else {
@@ -482,7 +496,7 @@ func serve(ctx context.Context, path string) error {
 		}
 	}
 	return runListeners(ctx, listeners, tlsConfig, api, func(sub context.Context) error {
-		return api.Reconcile(sub, interval, reload)
+		return api.Reconcile(sub, interval, func() { reload(sub) })
 	})
 }
 func client(ctx context.Context, args []string) error {

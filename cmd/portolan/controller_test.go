@@ -24,6 +24,12 @@ import (
 	p "github.com/c1emon/portolan/internal/publication"
 )
 
+func controllerFixture(dir, addr, url string) config.Controller {
+	return config.Controller{Listen: config.ListenAddresses{addr}, Database: filepath.Join(dir, "controller.db"), AdminCredential: "TEST_ADMIN", SourceCredentials: map[string]string{"sea": "TEST_SOURCE_1"},
+		Platform:    plan.Platform{BackendSources: map[string]plan.BackendSource{"vip": {Source: "sea", Gateway: "gw/public"}}, Targets: map[string]plan.Target{"edge": {Type: "caddy", Port: 443}}, Policies: map[string]plan.Policy{"publish": {Mode: "auto", Targets: map[string]plan.Options{"edge": {}}}}, Bindings: []plan.Binding{{Source: "sea", Gateway: "gw/public", Listener: "https", DefaultPolicy: "publish", AllowedPolicies: []string{"publish"}, Entrance: "edge", DefaultBackend: "vip", AllowedBackends: []string{"vip"}}}},
+		Connections: map[string]config.Connection{"edge": {URL: url, Server: "front", Identity: "edge-device", Listen: ":443"}}}
+}
+
 // A failed candidate cannot rotate identity independently of its policy.
 func TestControllerReloadWhileTargetOffline(t *testing.T) {
 	t.Run("candidate_recovers", func(t *testing.T) { testOfflineReload(t, false, true) })
@@ -67,9 +73,7 @@ func testOfflineReload(t *testing.T, invalid, multi bool) {
 	defer peer.Close()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "controller.json")
-	cfg := config.Controller{Listen: config.ListenAddresses{addr}, Database: filepath.Join(dir, "controller.db"), AdminCredential: "TEST_ADMIN", SourceCredentials: map[string]string{"sea": "TEST_SOURCE_1"},
-		Platform:    plan.Platform{BackendSources: map[string]plan.BackendSource{"vip": {Source: "sea", Gateway: "gw/public"}}, Targets: map[string]plan.Target{"edge": {Type: "caddy", Port: 443}}, Policies: map[string]plan.Policy{"publish": {Mode: "auto", Targets: map[string]plan.Options{"edge": {}}}}, Bindings: []plan.Binding{{Source: "sea", Gateway: "gw/public", Listener: "https", DefaultPolicy: "publish", AllowedPolicies: []string{"publish"}, Entrance: "edge", DefaultBackend: "vip", AllowedBackends: []string{"vip"}}}},
-		Connections: map[string]config.Connection{"edge": {URL: edge.URL, Server: "front", Identity: "edge-device", Listen: ":443"}}}
+	cfg := controllerFixture(dir, addr, edge.URL)
 	if invalid {
 		cfg.Platform.Policies["publish"] = plan.Policy{Mode: "manual", Targets: map[string]plan.Options{"edge": {}}}
 	}
@@ -263,4 +267,68 @@ func (l *reloadLog) Write(b []byte) (int, error) {
 		l.rejected.Store(true)
 	}
 	return len(b), nil
+}
+
+func TestListenerFailureCancelsReload(t *testing.T) {
+	t.Setenv("TEST_ADMIN", "admin")
+	t.Setenv("TEST_SOURCE_1", "old")
+	active := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"@id":"edge-device","listen":[":443"],"routes":[]}`)
+	}))
+	defer active.Close()
+	started, canceled := make(chan struct{}), make(chan struct{})
+	candidate := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-r.Context().Done()
+		close(canceled)
+	}))
+	defer candidate.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "controller.json")
+	cfg := controllerFixture(dir, "127.0.0.1:0", active.URL)
+	ls, tc, err := bindController(cfg, net.Listen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeListeners(ls)
+
+	// Queue the candidate for the first refresh, after startup has used cfg.
+	next := controllerFixture(dir, cfg.Listen[0], candidate.URL)
+	data, err := json.Marshal(next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- serveBound(ctx, path, cfg, ls, tc) }()
+	select {
+	case <-started:
+	case err := <-done:
+		t.Fatalf("startup failed: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("reload did not start")
+	}
+	if err := ls[0].Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-canceled:
+	case <-time.After(3 * time.Second):
+		cancel()
+		<-done
+		t.Fatal("listener failure did not cancel candidate identity check")
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, net.ErrClosed) || ctx.Err() != nil {
+			t.Fatalf("expected listener error, got %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("controller did not stop")
+	}
 }
