@@ -1,0 +1,94 @@
+name: Release packages
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: packages-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    if: ${{ !github.event.deleted }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: '[[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]'
+        shell: bash
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - run: go test ./...
+      - run: node --test packaging/release.test.cjs
+
+  linux:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - run: sh packaging/linux.sh "$GITHUB_REF_NAME" --install-test
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-linux
+          path: dist/
+          if-no-files-found: error
+          overwrite: true
+
+  freebsd:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915 # v1
+        with:
+          release: '15.1'
+          arch: x86_64
+          envs: GITHUB_REF_NAME
+          prepare: pkg bootstrap -fy && pkg install -y go127
+          run: PATH=/usr/local/go127/bin:$PATH sh packaging/freebsd.sh "$GITHUB_REF_NAME" --install-test
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-freebsd
+          path: dist/
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    needs: [linux, freebsd]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: packaging
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: packages-*
+          path: dist
+          merge-multiple: true
+      - working-directory: dist
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          sha256sum portolan_"$version"_{amd64,arm64}.deb \
+            portolan_"$version"_linux_{amd64,arm64}.tar.gz \
+            "portolan-$version-freebsd15-amd64.pkg" > SHA256SUMS
+          sha256sum --strict --check SHA256SUMS
+      - uses: actions/github-script@v8
+        with:
+          script: |
+            await require('./packaging/release.cjs')(github, context, 'dist')
