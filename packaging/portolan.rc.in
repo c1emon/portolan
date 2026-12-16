@@ -1,0 +1,150 @@
+#!/bin/sh
+#
+# PROVIDE: portolan_@ROLE@
+# REQUIRE: LOGIN NETWORKING
+# KEYWORD: shutdown
+
+_portolan_role=@ROLE@
+_portolan_account=@ACCOUNT@
+_portolan_bin=/usr/local/bin/portolan
+_portolan_config=/usr/local/etc/portolan/$_portolan_role.json
+_portolan_env=/usr/local/etc/portolan/$_portolan_role.env
+
+_portolan_error() {
+    echo "portolan $_portolan_role: line $_portolan_number: $1" >&2
+    exit 1
+}
+
+# Only the daemon child reads credentials. Keep assignments in shell
+# positional parameters until every line has passed validation.
+_portolan_exec() {
+    set -eu
+    [ "$(id -u)" != 0 ] && [ "$(id -un)" = "$_portolan_account" ] || exit 1
+    cd /
+    set --
+    _portolan_number=0
+    if [ -e "$_portolan_env" ] || [ -L "$_portolan_env" ]; then
+        [ -f "$_portolan_env" ] && [ -r "$_portolan_env" ] || _portolan_error "unreadable environment file"
+        while IFS= read -r _portolan_line || [ -n "$_portolan_line" ]; do
+            _portolan_number=$((_portolan_number + 1))
+            case "$_portolan_line" in
+                ''|'#'*) continue ;;
+                *=*) _portolan_key=${_portolan_line%%=*} ;;
+                *) _portolan_error "missing equals sign" ;;
+            esac
+            case "$_portolan_key" in
+                ''|[0-9]*|*[!A-Za-z0-9_]*) _portolan_error "invalid name" ;;
+                PATH|IFS|ENV|BASH_ENV|CDPATH|SHELLOPTS|BASHOPTS|HOME|SHELL|LANG|NLSPATH|LD_*|LC_*|_portolan_*)
+                    _portolan_error "reserved name" ;;
+            esac
+            set -- "$@" "$_portolan_line"
+        done < "$_portolan_env"
+    fi
+    if [ "$#" -gt 0 ]; then
+        export "$@"
+    fi
+    # A delayed privilege drop or environment read can outlive onestart.
+    [ -f "$_portolan_permit" ] || exit 1
+    exec "$_portolan_bin" "$_portolan_role" "$_portolan_config"
+}
+
+if [ "${1-}" = --exec ]; then
+    _portolan_permit=${2-}
+    _portolan_exec
+fi
+
+. /etc/rc.subr
+name=portolan_@ROLE@
+rcvar=${name}_enable
+pidfile=/var/run/$name.pid
+start_cmd=_portolan_start
+status_cmd=_portolan_status
+stop_cmd=_portolan_stop
+
+_portolan_running() {
+    # daemon(8) writes a decimal PID without a trailing newline.
+    [ -f "$pidfile" ] && _portolan_pid=$(cat "$pidfile") || return 1
+    case "$_portolan_pid" in ''|0*|*[!0-9]*) return 1 ;; esac
+    [ "$(ps -p "$_portolan_pid" -o user= -o command= -ww | awk '{$1=$1; print}')" = \
+        "$_portolan_account $_portolan_bin $_portolan_role $_portolan_config" ] &&
+        [ "$(procstat -b "$_portolan_pid" | awk 'NR == 2 {print $NF}')" = "$_portolan_bin" ]
+}
+
+_portolan_status() {
+    if _portolan_running; then
+        echo "$name is running as pid $_portolan_pid."
+    else
+        echo "$name is not running."
+        return 1
+    fi
+}
+
+# Check once more after the last sleep, including when the budget is zero.
+_portolan_wait() {
+    _portolan_tries=$1
+    shift
+    until "$@"; do
+        [ "$_portolan_tries" -gt 0 ] || return 1
+        sleep 0.1
+        _portolan_tries=$((_portolan_tries - 1))
+    done
+}
+
+_portolan_started_or_exited() {
+    [ ! -e "$_portolan_supervisor" ] || _portolan_running
+}
+
+_portolan_cancel() {
+    # Only this attempt's daemon holds this unique, root-owned PID file.
+    # daemon forwards TERM to its child and unlinks its own file last.
+    pkill -TERM -L -F "$_portolan_supervisor" -x daemon 2>/dev/null || :
+    _portolan_wait 20 test ! -e "$_portolan_supervisor" && return 0
+
+    # A suspended child cannot act on TERM. Never signal a bare stale PID.
+    _portolan_parent=$(pgrep -L -F "$_portolan_supervisor" -x daemon 2>/dev/null) &&
+        pkill -KILL -P "$_portolan_parent" -L -F "$pidfile" 2>/dev/null || :
+    _portolan_wait 80 test ! -e "$_portolan_supervisor"
+}
+
+_portolan_start() {
+    _portolan_uid=$(id -u "$_portolan_account") || return 1
+    [ "$_portolan_uid" != 0 ] || return 1
+    _portolan_permit=$(mktemp "/var/run/$name.start.XXXXXXXX") || return 1
+    _portolan_supervisor=$_portolan_permit.pid
+    if ! /usr/bin/env -i PATH=/bin:/usr/bin:/sbin:/usr/sbin /usr/sbin/daemon \
+        -f -S -T "$name" -p "$pidfile" -P "$_portolan_supervisor" -u "$_portolan_account" \
+        /usr/local/etc/rc.d/"$name" --exec "$_portolan_permit"; then
+        unlink "$_portolan_permit"
+        return 1
+    fi
+    if _portolan_wait 50 _portolan_started_or_exited; then
+        unlink "$_portolan_permit" || return 1
+        [ -e "$_portolan_supervisor" ] && return 0
+    else
+        unlink "$_portolan_permit"
+        if ! _portolan_cancel; then
+            echo "$name: startup timed out; cleanup unconfirmed ($_portolan_supervisor)" >&2
+            return 1
+        fi
+    fi
+    echo "$name: startup failed; check syslog" >&2
+    return 1
+}
+
+_portolan_stopped() {
+    [ ! -e "$pidfile" ] && ! kill -0 "$_portolan_pid" 2>/dev/null
+}
+
+_portolan_stop() {
+    _portolan_status || return 1
+    kill -TERM "$_portolan_pid" || return 1
+    # The supervisor owns the pidfile lock until it finishes draining
+    # output after the child exits. Never unlink its file ourselves.
+    _portolan_wait 100 _portolan_stopped && return 0
+    echo "$name: stop timed out waiting for child and pidfile cleanup" >&2
+    return 1
+}
+
+load_rc_config "$name"
+: ${portolan_@ROLE@_enable:=NO}
+run_rc_command "$1"

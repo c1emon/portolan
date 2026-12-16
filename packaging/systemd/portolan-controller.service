@@ -1,0 +1,15 @@
+[Unit]
+Description=Portolan controller
+After=network.target
+
+[Service]
+Type=exec
+User=portolan
+Group=portolan
+WorkingDirectory=/
+EnvironmentFile=-/etc/portolan/controller.env
+ExecStart=/usr/bin/portolan controller /etc/portolan/controller.json
+Restart=no
+
+[Install]
+WantedBy=multi-user.target
