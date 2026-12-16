@@ -52,7 +52,8 @@ function fixture(t) {
   const github = { rest: { repos, git }, paginate: fn => fn() }
   const state = {
     repos, writes, releases, assets, context, commit: context.sha,
-    run: () => publish(github, context, dir),
+    delays: [],
+    run: () => publish(github, context, dir, ms => state.delays.push(ms)),
     async interruptUpload() {
       state.interrupt = 'c.pkg'
       await assert.rejects(state.run(), /interrupted/)
@@ -63,6 +64,54 @@ function fixture(t) {
   }
   return state
 }
+
+test('wait for a newly created draft without repeating any writes', async t => {
+  const f = fixture(t)
+  f.repos.listReleases = () => {
+    if (f.delays.length === 4) return f.releases
+    assert.ok(f.writes.length <= 1)
+    return []
+  }
+  await f.run()
+  assert.deepEqual(f.delays, [1000, 2000, 4000, 8000])
+  assert.deepEqual(f.writes, ['create', 'a.deb', 'b.deb', 'c.pkg', 'a.tar.gz', 'b.tar.gz', 'SHA256SUMS', 'publish'])
+})
+
+test('leave an invisible draft untouched when retries run out', async t => {
+  const f = fixture(t)
+  f.repos.listReleases = () => []
+  await assert.rejects(f.run(), /still missing/)
+  assert.deepEqual(f.delays, [1000, 2000, 4000, 8000])
+  assert.deepEqual(f.writes, ['create'])
+})
+
+for (const [problem, mutate] of Object.entries({
+  moved: f => { f.commit = 'other' },
+  replaced: f => { f.releases[0].id++ },
+  published: f => { f.releases[0].draft = false },
+  foreign: f => { f.releases[0].author.login = 'someone' },
+  duplicate: f => f.releases.push({ ...f.releases[0], id: 42 }),
+})) {
+  test('stop immediately during visibility retry on ' + problem, async t => {
+    const f = fixture(t)
+    f.repos.listReleases = () => {
+      if (!f.delays.length) return []
+      mutate(f)
+      return problem === 'moved' ? [] : f.releases
+    }
+    await assert.rejects(f.run(), /moved|unowned/)
+    assert.deepEqual(f.delays, [1000])
+    assert.deepEqual(f.writes, ['create'])
+  })
+}
+
+test('never retry disappearance after a draft was visible', async t => {
+  const f = fixture(t)
+  f.repos.listReleases = () => f.assets.length ? [] : f.releases
+  await assert.rejects(f.run(), /Missing/)
+  assert.deepEqual(f.delays, [])
+  assert.deepEqual(f.writes, ['create', 'a.deb'])
+})
 
 test('resume an interrupted draft and protect the public result', async t => {
   const f = fixture(t)

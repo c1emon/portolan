@@ -1,7 +1,8 @@
 const { readFileSync } = require('node:fs')
 const { createHash } = require('node:crypto')
+const { setTimeout: sleep } = require('node:timers/promises')
 
-module.exports = async function publish(github, { repo, ref, sha }, dir) {
+module.exports = async function publish(github, { repo, ref, sha }, dir, wait = sleep) {
   const { repos, git } = github.rest
   if (!/^refs\/tags\/v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(ref)) {
     throw new Error('Expected a release tag')
@@ -33,15 +34,31 @@ module.exports = async function publish(github, { repo, ref, sha }, dir) {
     if (object.type !== 'commit' || object.sha !== sha) throw new Error('Release tag moved')
   }
 
-  async function draft(expectedID) {
+  async function listDraftCandidates() {
     const all = await github.paginate(repos.listReleases, { ...repo, per_page: 100 })
-    const matches = all.filter(r => r.tag_name === tag)
     await checkTag()
+    return all.filter(r => r.tag_name === tag)
+  }
+
+  // Only the first list lookup after our own create may lag behind the write.
+  let awaitingVisibility = false
+  async function draft(expectedID) {
+    let matches = await listDraftCandidates()
+    if (expectedID && awaitingVisibility) {
+      for (const delay of [1000, 2000, 4000, 8000]) {
+        if (matches.length) break
+        await wait(delay)
+        matches = await listDraftCandidates()
+      }
+      if (!matches.length) throw new Error('New draft still missing after visibility retries')
+      awaitingVisibility = false
+    }
     if (!matches.length && !expectedID) {
       const { data } = await repos.createRelease({
         ...repo, tag_name: tag, target_commitish: sha, draft: true, name: tag, body,
       })
       matches.push(data)
+      awaitingVisibility = true
     }
     const [r] = matches
     if (matches.length !== 1 || !r.id || (expectedID && r.id !== expectedID) ||
