@@ -1,0 +1,15 @@
+[Unit]
+Description=Portolan agent
+After=network.target
+
+[Service]
+Type=exec
+User=portolan-agent
+Group=portolan-agent
+WorkingDirectory=/
+EnvironmentFile=-/etc/portolan/agent.env
+ExecStart=/usr/bin/portolan agent /etc/portolan/agent.json
+Restart=no
+
+[Install]
+WantedBy=multi-user.target

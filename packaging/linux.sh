@@ -16,7 +16,11 @@ for arch in amd64 arm64; do
     bin="$root/usr/bin"
     deb="dist/portolan_${version}_$arch.deb"
     archive="dist/portolan_${version}_linux_$arch.tar.gz"
-    mkdir -p "$bin" "$root/DEBIAN"
+    units=/usr/lib/systemd/system
+    mkdir -p "$bin" "$root/DEBIAN" "$root$units"
+    for role in controller agent; do
+        install -m 0644 "packaging/systemd/portolan-$role.service" "$root$units/"
+    done
     CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -mod=readonly -trimpath \
         -ldflags "-X main.version=$tag" -o "$bin/portolan" ./cmd/portolan
     cat > "$root/DEBIAN/control" <<CONTROL
@@ -33,8 +37,13 @@ CONTROL
     test "$(dpkg-deb -f "$deb" Architecture)" = "$arch"
     unpacked="$work/deb-$arch"
     dpkg-deb -x "$deb" "$unpacked"
-    test "$(find "$unpacked" ! -type d)" = "$unpacked/usr/bin/portolan"
-    test -x "$unpacked/usr/bin/portolan"
+    cat > "$work/files" <<FILES
+f 755 /usr/bin/portolan
+f 644 $units/portolan-agent.service
+f 644 $units/portolan-controller.service
+FILES
+    find "$unpacked" ! -type d -printf '%y %m /%P\n' | LC_ALL=C sort -k3 > "$work/actual-files"
+    cmp "$work/files" "$work/actual-files"
     case "$arch" in
         amd64) machine='Advanced Micro Devices X86-64' ;;
         arm64) machine='AArch64' ;;
@@ -56,5 +65,10 @@ CONTROL
         test "$(dpkg-query -W -f='${Version} ${Architecture}' portolan)" = "$version $arch"
         /usr/bin/portolan version > "$work/actual"
         cmp "$work/expected" "$work/actual"
+        systemd-analyze verify "$units/portolan-controller.service" "$units/portolan-agent.service"
+        for role in controller agent; do
+            test "$(systemctl is-enabled "portolan-$role.service")" = disabled
+            test "$(systemctl is-active "portolan-$role.service")" = inactive
+        done
     fi
 done
